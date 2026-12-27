@@ -4,6 +4,9 @@ import time
 import threading
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from presentation import normalize_snapshot, filesystem_disk, distinct_filesystems
+from protocol import severity
+from panel_data import TTL
 
 SUPERVISOR = "172.30.32.2"
 METRICS = {
@@ -16,20 +19,20 @@ METRICS = {
     "capacity_bytes": ("Ємність", "bytes"),
     "available_spare": ("Доступний резерв", "%"),
     "available_spare_threshold": ("Поріг резерву", "%"),
-    "reallocated_sector_count": ("Переназначені сектори", ""),
-    "reallocated_event_count": ("Події переназначення", ""),
-    "current_pending_sector_count": ("Сектори, що очікують переназначення", ""),
+    "reallocated_sector_count": ("Перепризначені сектори", ""),
+    "reallocated_event_count": ("Події перепризначення", ""),
+    "current_pending_sector_count": ("Сектори, що очікують перепризначення", ""),
     "offline_uncorrectable": ("Невиправні сектори", ""),
     "reported_uncorrectable_errors": ("Невиправні помилки", ""),
     "spin_retry_count": ("Повторні спроби розкручування", ""),
-    "command_timeout": ("Тайм-аути команд (RAW)", ""),
+    "command_timeout": ("Тайм-аути команд", ""),
     "media_errors": ("Помилки носія", ""),
     "critical_warning": ("Критичний код NVMe", ""),
     "unsafe_shutdowns": ("Аварійні вимкнення", ""),
 }
 # Translate standard names, not ambiguous vendor-specific raw meanings.
 ATTR_LABELS = {
-    "reallocated_sector_ct":"Переназначені сектори",
+    "reallocated_sector_ct":"Перепризначені сектори",
     "power_cycle_count":"Кількість увімкнень",
     "power_on_hours":"Напрацювання",
     "program_fail_count_chip":"Помилки програмування (чип)",
@@ -44,88 +47,182 @@ ATTR_LABELS = {
     "command_timeout":"Тайм-аути команд",
     "temperature_celsius":"Температура",
     "ecc_error_rate":"Корекція помилок ECC",
-    "reallocated_event_count":"Події переназначення",
+    "reallocated_event_count":"Події перепризначення",
     "current_pending_sector":"Нестабільні сектори",
     "offline_uncorrectable":"Невиправні сектори",
     "udma_crc_error_count":"Помилки інтерфейсу CRC",
     "total_lbas_written":"Лічильник запису LBA",
     "total_lbas_read":"Лічильник читання LBA",
+    "total_writes_gb":"Записано даних, ГБ",
+    "total_reads_gb":"Прочитано даних, ГБ",
+    "ssd_life_left":"Залишок ресурсу SSD (за виробником)",
+    "percent_lifetime_remain":"Залишок ресурсу SSD (за виробником)",
+    "raw_read_error_rate":"Помилки читання (RAW)",
+    "seek_error_rate":"Помилки позиціонування (RAW)",
+    "spin_up_time":"Час розкручування",
+    "start_stop_count":"Цикли старту та зупинки",
+    "power_off_retract_count":"Аварійні паркування головок",
+    "load_cycle_count":"Цикли паркування головок",
+    "high_fly_writes":"Записи за межами висоти польоту",
+    "reported_uncorrect":"Невиправні помилки",
+    "udma_crc_error_count":"Помилки інтерфейсу CRC",
+    "used_rsvd_blk_cnt_tot":"Використані резервні блоки",
+    "hardware_ecc_recovered":"Виправлення помилок ECC",
+    "airflow_temperature_cel":"Температура (потік повітря)",
+    "spin_retry_count":"Повторні спроби розкручування",
+    "end-to-end_error":"Помилки передавання даних",
+    "runtime_bad_block":"Дефектні блоки під час роботи",
+    "unknown_attribute":"Атрибут виробника",
+    "unknown_ssd_attribute":"Атрибут виробника SSD",
+
 }
 def attr_name(a):
     original=a.get("name","")
     label=ATTR_LABELS.get(original.lower())
-    return f'{e(label)}<br><small>{e(original)}</small>' if label else e(original)
+    return f'{e(label or "Атрибут виробника")}<br><small>{e(original)}</small>'
 def e(value):
     return html.escape(str("—" if value is None else value), quote=True)
 
 def num(value):
-    return f"{value:,.1f}".replace(",", " ").replace(".", ",").removesuffix(",0") if isinstance(value,(int,float)) else str(value)
+    if type(value) is int:return f"{value:,}".replace(",", " ")
+    return f"{value:,.1f}".replace(",", " ").replace(".", ",").removesuffix(",0") if isinstance(value,float) else str(value)
 
 def size(value):
-    for unit, n in (("ТБ", 10**12), ("ГБ", 10**9), ("МБ", 10**6)):
+    for unit, n in (("ТБ", 10**12), ("ГБ", 10**9), ("МБ", 10**6), ("КБ",10**3)):
         if value >= n: return f"{num(value/n)} {unit}"
     return f"{num(value)} Б"
 
-def by_disk(f, disks):
-    import re
-    source=f["device"]
-    matches=[d for d in disks if source==d["path"] or (
-        re.fullmatch(r"/dev/sd[a-z]+",d["path"]) and re.fullmatch(re.escape(d["path"])+r"[0-9]+",source)) or (
-        re.fullmatch(r"/dev/(?:nvme[0-9]+n[0-9]+|mmcblk[0-9]+)",d["path"]) and re.fullmatch(re.escape(d["path"])+r"p[0-9]+",source))]
-    return matches[0]["id"] if len(matches)==1 else None
+def fresh(s,now):
+    return bool(s and -300<=now-s["generated_at"]<=max(900,3*s["interval"]))
 
-def health(d):
-    m=d["metrics"]
-    if m.get("smart_status")=="failed":
-        return "danger","SMART: несправність"
-    rs=d["read_status"]
-    if rs=="standby": return "neutral","Режим очікування"
-    if rs=="unavailable": return "warn","Зчитування недоступне"
-    if any(m.get(k,0)>0 for k in ("reallocated_sector_count","reported_uncorrectable_errors","current_pending_sector_count","offline_uncorrectable","media_errors","critical_warning")):
-        return "danger","Виявлено помилки носія"
-    if rs=="partial":return "warn","Неповні SMART-дані"
-    if rs=="unsupported":return "neutral","SMART недоступний"
-    if m.get("temperature",0)>=60 or m.get("wear_leveling_count",0)>=90 or m.get("command_timeout",0)>100 or m.get("reallocated_event_count",0)>0 or m.get("spin_retry_count",0)>0 or ("available_spare" in m and "available_spare_threshold" in m and m["available_spare"]<=m["available_spare_threshold"]):
-        return "warn","Потребує уваги"
-    if rs=="ok" and m.get("smart_status")=="passed":return "good","SMART: справний"
-    return "neutral","Стан невідомий"
+def health(d, options=None):
+    code,reasons=severity(d,options or {})
+    colors={"no":"good","maybe":"warn","yes":"danger","unknown":"neutral","unsupported":"neutral"}
+    status={"no":"Справний","maybe":"Потребує уваги","yes":"Критичне попередження","unknown":"Немає висновку","unsupported":"SMART не підтримується"}[code]
+    if code=="unknown":
+        status={"standby":"Режим очікування","unavailable":"Недоступний","partial":"Неповні дані"}.get(d["read_status"],status)
+    return colors[code],status,reasons
+
+def timestamp(value):
+    dt=datetime.fromtimestamp(value,timezone.utc)
+    return f'<time datetime="{e(dt.isoformat())}">{e(dt.strftime("%d.%m.%Y %H:%M UTC"))}</time>'
+
+def bar(percent,color):
+    return f'<progress class="{color}" max="100" value="{max(0,min(100,percent))}"></progress>'
 
 def fs_html(f):
     percent=max(0,min(100,float(f["percent"])))
-    return f'<div class="fs"><div><b>{e(f["mountpoint"])}</b> <small>{e(f["fstype"])}</small><span>{e(num(percent))}%</span></div><progress max="100" value="{percent}"></progress><small>{e(size(f["used_bytes"]))} зайнято з {e(size(f["total_bytes"]))}; доступно {e(size(f["available_bytes"]))}</small></div>'
+    color="danger" if percent>=95 else "warn" if percent>=85 else "normal"
+    aliases=f' · також {e(", ".join(f["aliases"]))}' if f.get("aliases") else ""
+    return f'<div class="fs {color}"><div class="fs-head"><b>{e(f["mountpoint"])}</b><span>{e(num(percent))}%</span></div>{bar(percent,color)}<small>{e(size(f["used_bytes"]))} / {e(size(f["total_bytes"]))} · вільно {e(size(f["available_bytes"]))}{aliases}</small></div>'
 
-def disk_html(d, fs):
-    m=d["metrics"]; color,status=health(d)
-    labels={"ssd":"SATA SSD","hdd":"HDD","nvme":"NVMe","unknown":"Накопичувач"}
-    items = "".join(f'<div class="metric"><span>{e(label)}</span><b>{e(size(m[k]) if unit=="bytes" else num(m[k])+unit)}</b></div>' for k,(label,unit) in METRICS.items() if k in m)
-    rows = "".join(f'<tr><td>{e(a["id"])}</td><td>{attr_name(a)}</td><td>{e(a["value"])}</td><td>{e(a["worst"])}</td><td>{e(a["threshold"])}</td><td>{e(a["raw"])}</td></tr>' for a in d.get("attributes",[]))
-    # Original attribute names preserved, without guessing vendor meanings.
-    attrs = f'<details data-key="{e(d["id"])}"><summary>Атрибути SMART ({len(d.get("attributes",[]))})</summary><div class="table"><table><thead><tr><th>№</th><th>Атрибут виробника</th><th>Норм.</th><th>Найгірше</th><th>Поріг</th><th>RAW</th></tr></thead><tbody>{rows}</tbody></table></div></details>' if rows else ""
-    note = '<p class="note">Частина показників не прочитана. Це не підтверджує несправність диска. Докладна діагностика — у журналі застосунку.</p>' if d["read_status"] in ("partial","unavailable","unsupported") else ""
-    return f'<article><div class="drive-head"><div><h2>{e(d["model"])}</h2><small>{e(labels.get(d["kind"],d["kind"]))} · {e(d["path"])}</small></div><span class="pill {color}">{e(status)}</span></div>{note}<div class="metrics">{items}</div>{"".join(fs_html(f) for f in fs)}{attrs}</article>'
+PRIMARY=("temperature","wear_leveling_count","power_on_hours","data_written_bytes","data_read_bytes","power_cycle_count")
+def metric_value(key,v):
+    if v is None:return "Немає даних"
+    unit=METRICS[key][1]
+    if unit=="bytes":return size(v)
+    if key=="power_on_hours":return f"{num(v)} год"
+    return num(v)+unit
 
-def render(snap, version, now=None):
-    now=time.time() if now is None else now
-    if not snap or now-snap["generated_at"]>max(900,3*snap["interval"]):
-        return '<div class="empty" role="status">Очікуємо актуальні дані SMART. Перевірте журнал застосунку.</div>'
-    disks=snap["disks"]; fs=snap["filesystems"]
-    matches={f["id"]:by_disk(f,disks) for f in fs}
-    ts=datetime.fromtimestamp(snap["generated_at"],timezone.utc).strftime("%d.%m.%Y %H:%M UTC")
-    out=f'<section class="machine"><div><h1>{e(snap["name"])}</h1><small>{e(snap["os"])} · {len(disks)} накопичувач(ів) · Агент {e(version)}</small></div><small>Оновлено: <time datetime="{e(datetime.fromtimestamp(snap["generated_at"],timezone.utc).isoformat())}">{e(ts)}</time></small></section>'
-    out+='<div class="drives">'+"".join(disk_html(d,[f for f in fs if matches[f["id"]]==d["id"]]) for d in disks)+'</div>'
-    if not disks:out+='<p class="empty">Накопичувачі не виявлено.</p>'
+def metric_color(key, val, opts):
+    if val is None:return "neutral"
+    if key in ("reallocated_sector_count","current_pending_sector_count","offline_uncorrectable","reported_uncorrectable_errors","media_errors","critical_warning") and val>0:return "danger"
+    if key in ("reallocated_event_count","spin_retry_count") and val>0:return "warn"
+    if key=="command_timeout" and val>opts.get("command_timeout_warning",100):return "warn"
+    if key=="temperature" and val>=opts.get("temperature_warning",60):return "warn"
+    if key=="wear_leveling_count" and val>=opts.get("wear_warning",90):return "warn"
+    return "normal"
+
+def metric_html(k,m,opts):
+    val=m.get(k)
+    level=metric_color(k,val,opts)
+    if k=="available_spare" and val is not None and "available_spare_threshold" in m and val<=m["available_spare_threshold"]:level="danger"
+    fill=bar(val,level) if k=="wear_leveling_count" and val is not None else ""
+    tooltip=""
+    if k=="power_on_hours" and val is not None and val>=24:fill=f'<small>{e(num(val/24))} діб</small>'
+    return f'<div class="metric {level}"><span>{e(METRICS[k][0])}</span><b{tooltip}>{e(metric_value(k,val))}</b>{fill}</div>' 
+
+def attr_row(a):
+    val=a.get("value");worst=a.get("worst");th=a.get("threshold")
+    level="danger" if isinstance(th,int) and th>0 and isinstance(val,int) and val<=th else "warn" if isinstance(th,int) and th>0 and isinstance(worst,int) and worst<=th else ""
+    raw=a.get("raw")
+    if isinstance(raw,str) and raw.isdecimal() and len(raw)<21:raw=num(int(raw))
+    elif type(raw) is int:raw=num(raw)
+    return f'<tr class="{level}"><td>{e(a["id"])}</td><td>{attr_name(a)}</td><td>{e(val)}</td><td>{e(worst)}</td><td>{e(th)}</td><td>{e(raw)}</td></tr>'
+
+def disk_html(d,fs,host_id="",opts=None):
+    opts=opts or {}
+    m=d["metrics"];color,status,reasons=health(d,opts)
+    media={"ssd":"SATA SSD","hdd":"HDD","nvme":"NVMe","unknown":"Накопичувач"}.get(d["kind"],d["kind"])
+    cap=f' · {e(size(m["capacity_bytes"]))}' if "capacity_bytes" in m else ""
+    passed={"passed":"Загальна перевірка SMART: пройдено","failed":"Загальна перевірка SMART: не пройдено"}.get(m.get("smart_status"),"")
+    main_keys=[k for k in PRIMARY if k in m or k=="temperature" or (k=="wear_leveling_count" and d["kind"] in ("ssd","nvme"))]
+    items="".join(metric_html(k,m,opts) for k in main_keys)
+    other="".join(metric_html(k,m,opts) for k in METRICS if k in m and k not in PRIMARY and k!="capacity_bytes")
+    notes=f'<ul class="reasons {color}">'+"".join(f"<li>{e(r)}</li>" for r in reasons)+"</ul>" if reasons else ""
+    attrs=d.get("attributes",[])
+    table=""
+    if attrs:
+        rows="".join(attr_row(a) for a in attrs)
+        table=f'<h3>Атрибути SMART ({len(attrs)})</h3><small>Червоний — поточне нормоване значення досягло порога; жовтий — історичне найгірше значення досягало порога.</small><div class="table"><table><thead><tr><th>№</th><th>Атрибут</th><th>Норм.</th><th>Найгірше</th><th>Поріг</th><th>RAW виробника</th></tr></thead><tbody>{rows}</tbody></table></div>'
+    note=""
+    if d["model"].strip().upper() in ("ST9500325AS","ST9500325ASG") and attrs:
+        note='<p><small>Для атрибутів 5, 188 і 196 цієї моделі використано молодше 16-бітне поле; оригінальний RAW збережено нижче.</small></p>'
+    details=f'<details data-key="{e(host_id+"-"+d["id"])}"><summary>Детальні показники</summary><div class="metrics extra">{other}</div>{note}{table}</details>' if other or table else ""
+    return f'<article class="disk {color}"><div class="drive-head"><div><h3>{e(d["model"])}</h3><small>{e(media)}{cap} · {e(d["path"])}</small></div><span class="pill {color}">{e(status)}</span></div><div class="smart-result">{e(passed)}</div>{notes}<div class="metrics">{items}</div>{"".join(fs_html(f) for f in fs)}{details}</article>'
+
+def machine_html(s,title,address,opts):
+    disks=s["disks"];fs=distinct_filesystems(s["filesystems"])
+    matches={f["id"]:filesystem_disk(f,disks) for f in fs}
+    matched=lambda f,d:matches[f["id"]] is not None and matches[f["id"]]["id"]==d["id"]
     other=[f for f in fs if matches[f["id"]] is None]
-    if other:out+='<section class="unmatched"><h2>Файлові системи без однозначного диска</h2>'+"".join(fs_html(f) for f in other)+'</section>'
+    addr=f' · {e(address)}' if address else ""
+    status=f'<small>{e(s["os"])}{addr} · Агент {e(s["version"])}</small>'
+    header=f'<div class="machine-heading"><div><h2>{e(title)} <span class="count">{len(disks)}</span></h2>{status}</div><div class="machine-time"><span class="online">На зв’язку</span><small>Дані: {timestamp(s["generated_at"])}</small></div></div>'
+    out=f'<section class="machine">{header}<div class="drives">'+"".join(disk_html(d,[f for f in fs if matched(f,d)],s["host_id"],opts) for d in disks)+'</div>'
+    if not disks:out+='<p class="empty">Фізичні накопичувачі не виявлено.</p>'
+    if other:out+='<details class="unmatched" data-key="'+e(s["host_id"]+"-fs")+'"><summary>Інші файлові системи ('+str(len(other))+')</summary><p><small>Логічні томи або розділи без однозначного фізичного накопичувача.</small></p>'+"".join(fs_html(f) for f in other)+'</details>'
+    return out+"</section>"
+
+def offline_html(name,address=""):
+    return f'<section class="offline"><div><h2>{e(name)}</h2><small>{e(address)}</small></div><span class="pill neutral">Немає актуальних даних</span></section>'
+
+def render(snap,version,now=None,state=None):
+    now=time.time() if now is None else now
+    active=[];offline=[];local_opts={};notice=""
+    if state:
+        stamp,payload=state
+        local_opts=payload["local_options"]
+        for h in payload["hosts"]:
+            if now-stamp<=TTL and h["online"] and fresh(h["snapshot"],now):
+                active.append((normalize_snapshot(h["snapshot"]),h["name"],h["address"],h["options"]))
+            else:offline.append((h["name"],h["address"]))
+        if now-stamp>TTL:notice="Зв’язок з інтеграцією втрачено. Віддалені дані не є актуальними."
+    else:notice="Очікуємо дані інтеграції OZTA SMART. Після оновлення інтеграції віддалені машини з’являться автоматично."
+    if fresh(snap,now):active.insert(0,(normalize_snapshot(snap),snap["name"],"",local_opts))
+    else:offline.insert(0,("HAOS",""))
+    counts={"good":0,"warn":0,"danger":0,"neutral":0}
+    for s,_,_,opts in active:
+        for d in s["disks"]:counts[health(d,opts)[0]]+=1
+    badges=[("Накопичувачі",sum(counts.values()),"normal"),("Справні",counts["good"],"good"),("Увага",counts["warn"],"warn"),("Критичні",counts["danger"],"danger")]
+    if counts["neutral"]:badges.append(("Невідомий стан",counts["neutral"],"neutral"))
+    if offline:badges.append(("Машини офлайн",len(offline),"neutral"))
+    summary='<div class="overview">'+''.join(f'<div class="total {c}"><span>{e(label)}</span><b>{n}</b></div>' for label,n,c in badges)+'</div>'
+    out=summary
+    if notice:out+=f'<div class="notice">{e(notice)}</div>'
+    out+="".join(machine_html(s,name,address,opts) for s,name,address,opts in active)
+    out+="".join(offline_html(name,address) for name,address in offline)
+    if not active:out+='<div class="empty">Очікуємо актуальні дані SMART.</div>'
     return out
 
-STYLE="""*{box-sizing:border-box}body{margin:0;background:#f3f6f8;color:#1d3441;font:15px/1.5 system-ui,sans-serif}header{padding:18px 24px;background:#fff;border-bottom:1px solid #d9e4e9;display:flex;align-items:center;justify-content:space-between;gap:12px}header b{font-size:22px;color:#075b73}button{background:#075b73;color:#fff;border:0;border-radius:8px;padding:10px 16px;font:inherit;font-weight:600;cursor:pointer}main{max-width:1400px;margin:auto;padding:22px}h1,h2{margin:0;line-height:1.3}h1{font-size:24px}h2{font-size:19px;color:#153949}small{color:#607687}.machine{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:6px 0 18px}.drives{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,440px),1fr));gap:18px}article,.unmatched,.empty{border:1px solid #d7e1e7;background:white;border-radius:13px;padding:18px}.drive-head,.fs>div{display:flex;align-items:center;justify-content:space-between;gap:12px}.drive-head{flex-wrap:wrap;padding-bottom:14px}.pill{border-radius:20px;padding:5px 11px;font-weight:600;font-size:13px}.good{background:#e4f4eb;color:#177045}.warn{background:#fff2d9;color:#8a5a08}.danger{background:#fce3e3;color:#a12c2c}.neutral{background:#eaf0f4;color:#506475}.note{background:#fff9ed;color:#785b2c;padding:10px 12px;border-radius:8px}.metrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.metric{background:#f4f7f9;border-radius:8px;padding:10px 12px;display:flex;flex-direction:column;gap:4px}.metric span{font-size:13px;color:#607687}.metric b{font-size:18px;overflow-wrap:anywhere}.fs{border-top:1px solid #e2e8ed;padding-top:14px;margin-top:14px}.fs>div span{margin-left:auto;font-weight:600}progress{width:100%;height:13px;accent-color:#087b8d}details{margin-top:15px;border-top:1px solid #e2e8ed;padding-top:12px}summary{cursor:pointer;font-weight:600;color:#075b73}.table{overflow:auto}table{border-collapse:collapse;width:100%;font-size:13px;margin-top:12px}th,td{padding:8px;text-align:left;border-bottom:1px solid #e2e8ed}th{background:#edf3f6}tbody tr:nth-child(even){background:#f7f9fb}.unmatched{margin-top:18px}#message{font-size:13px;color:#607687;text-align:right;padding-top:8px}@media(max-width:600px){main{padding:12px}header{padding:12px}header b{font-size:19px}.machine{align-items:flex-start;flex-direction:column}article{padding:13px}.metric b{font-size:16px}}"""
+STYLE="""*{box-sizing:border-box}body{margin:0;background:#f4f6f8;color:#20333e;font:14px/1.45 system-ui,sans-serif}header{position:sticky;top:0;z-index:5;padding:13px 26px;background:#fff;border-bottom:1px solid #dbe4e8;display:flex;align-items:center;justify-content:space-between;gap:12px}header strong{font-size:20px;letter-spacing:.2px;color:#0b5668}header small{margin-left:8px}button{background:#fff;color:#075b73;border:1px solid #b9cdd6;border-radius:7px;padding:8px 13px;font:inherit;font-weight:650;cursor:pointer}button:hover{background:#e9f3f6}button:focus-visible,summary:focus-visible{outline:3px solid #57a5bd;outline-offset:3px}main{max-width:1560px;margin:auto;padding:22px 26px}h2,h3{margin:0;line-height:1.3;overflow-wrap:anywhere}h2{font-size:21px}h3{font-size:15px;font-weight:700}small{color:#5a6d79;font-size:12px}.overview{display:flex;gap:12px;flex-wrap:wrap;margin-bottom:20px}.total{flex:1 1 130px;border:1px solid #dce4e8;background:#fff;border-radius:10px;padding:11px 15px;display:flex;align-items:center;justify-content:space-between;gap:10px}.total span{font-size:13px;font-weight:600}.total b{font-size:24px;font-variant-numeric:tabular-nums}.good{--status:#217849;--surface:#e9f5ed;--line:#b4ddc3;color:var(--status)}.warn{--status:#96560b;--surface:#fff3dc;--line:#e6c383;color:var(--status)}.danger{--status:#b4262c;--surface:#fcebec;--line:#e4a6a9;color:var(--status)}.neutral{--status:#536d7b;--surface:#edf2f5;--line:#cbd8df;color:var(--status)}.normal{--status:#12677c;--surface:#f1f5f7;--line:#d4e2e6}.total.good,.total.warn,.total.danger,.total.neutral{background:var(--surface);border-color:var(--line)}.machine{margin:0 0 24px}.machine-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:0 0 12px}.machine-heading h2{display:flex;align-items:center;gap:9px}.count{font-size:12px;font-weight:600;color:#576d79;background:#e4eaee;padding:2px 8px;border-radius:15px}.machine-time{text-align:right;display:flex;flex-direction:column;gap:2px}.online{color:#217849;font-size:12px;font-weight:650}.drives{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:12px;align-items:start}.disk{background:white;border:1px solid #d7e1e7;border-top:3px solid var(--status,#7392a3);border-radius:10px;padding:16px;min-width:0;color:#20333e;box-shadow:0 1px 2px #20333e08}.drive-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:5px}.drive-head h3{font-size:17px}.pill{display:inline-flex;align-items:center;gap:5px;border:1px solid var(--line);background:var(--surface);color:var(--status);border-radius:6px;padding:4px 8px;font-size:12px;font-weight:700;white-space:nowrap}.pill:before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}.smart-result{font-size:12px;color:#5a6d79;margin:5px 0 10px}.smart-result:empty{display:none}.reasons{font-size:13px;color:var(--status);background:var(--surface);border-left:3px solid var(--status);padding:9px 12px 9px 26px;margin:10px 0;border-radius:5px;overflow-wrap:anywhere}.reasons li+li{margin-top:4px}.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(112px,1fr));gap:8px;margin-top:10px}.metric{background:#f3f6f8;padding:8px 10px;border-radius:6px;min-width:0;display:flex;flex-direction:column;gap:2px}.metric span{color:#5a6d79;font-size:12px}.metric b{font-size:16px;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}.metric.warn,.metric.danger{background:var(--surface)}.metric.warn span,.metric.danger span{color:var(--status)}.resource{display:grid;grid-template-columns:1fr auto;gap:4px;margin-top:12px;font-size:12px}.resource progress{grid-column:1/-1}.fs{border-top:1px solid #e4e9ec;margin-top:12px;padding-top:10px}.fs-head{display:flex;align-items:center;justify-content:space-between;gap:12px}.fs-head b{overflow-wrap:anywhere}.fs-head span{font-weight:700;white-space:nowrap}.fs small{overflow-wrap:anywhere}.fs.normal{color:inherit}progress{appearance:none;height:7px;width:100%;border:0;border-radius:7px;overflow:hidden;background:#e5ebef;margin:5px 0}progress::-webkit-progress-bar{background:#e5ebef;border-radius:7px}progress::-webkit-progress-value{background:var(--status,#16748a);border-radius:7px}progress::-moz-progress-bar{background:var(--status,#16748a);border-radius:7px}details{margin-top:12px;border-top:1px solid #dfe7eb;padding-top:10px}summary{cursor:pointer;font-weight:650;color:#075b73;font-size:13px}details[open]>summary{margin-bottom:12px}.extra:empty{display:none}.table{overflow:auto;max-width:100%;margin-top:8px}details h3{font-size:14px;margin-top:15px}table{border-collapse:collapse;width:100%;font-size:12px;min-width:580px}th,td{padding:8px 6px;text-align:left;border-bottom:1px solid #e3e9ed}th{background:#eef3f6;white-space:nowrap}td small{display:block}td:last-child{overflow-wrap:anywhere}tbody tr:nth-child(even){background:#f7f9fa}tbody tr.warn,tbody tr.danger{background:var(--surface);color:var(--status)}.unmatched{background:#fff;border:1px solid #dce4e8;padding:12px 16px;border-radius:8px}.notice,.empty,.offline{background:#edf2f5;border:1px solid #cbd8df;padding:12px 16px;border-radius:8px;color:#435b69;margin-bottom:16px}.offline{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}.offline h2{font-size:19px}#message{font-size:13px;color:#96560b;margin-top:10px}@media(max-width:650px){header{padding:10px 14px}header small{display:none}main{padding:14px}.overview{gap:6px;margin-bottom:18px}.total{flex-basis:110px;padding:9px 10px}.total b{font-size:20px}.machine-heading{align-items:flex-start;gap:6px}.machine-time small{max-width:140px}.disk{padding:12px}.drive-head h3{font-size:15px}.metric b{font-size:15px}.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}}"""
 SCRIPT="""const content=document.querySelector('#content'), msg=document.querySelector('#message');
-function dates(){for(const t of document.querySelectorAll('time')){const d=new Date(t.dateTime);if(!isNaN(d)) t.textContent=d.toLocaleString('uk-UA');}}
+function dates(){for(const t of document.querySelectorAll('time')){const d=new Date(t.dateTime);if(!isNaN(d))t.textContent=d.toLocaleString('uk-UA');}}
 dates();let busy=false,last=content.innerHTML;
-async function refresh(){if(busy)return;busy=true;try{const r=await fetch('./overview',{cache:'no-store',credentials:'same-origin'});if(!r.ok)throw Error('http');const html=await r.text();if(html!==last){const open=new Set([...content.querySelectorAll('details[open]')].map(n=>n.dataset.key));const y=window.scrollY;content.innerHTML=html;for(const n of content.querySelectorAll('details'))n.open=open.has(n.dataset.key);dates();window.scrollTo(0,y);last=html;}msg.textContent='';}catch{msg.textContent='Не вдалося оновити дані. Попереднє відображення може бути застарілим.';}finally{busy=false;}}document.querySelector('button').onclick=refresh;setInterval(refresh,60000);"""
+async function refresh(){if(busy)return;busy=true;try{const r=await fetch('./overview',{cache:'no-store',credentials:'same-origin'});if(!r.ok)throw Error('http');const html=await r.text();if(html!==last){const open=new Set([...content.querySelectorAll('details[open]')].map(n=>n.dataset.key));const y=window.scrollY;const focus=document.activeElement?.closest('details')?.dataset.key;content.innerHTML=html;for(const n of content.querySelectorAll('details')){n.open=open.has(n.dataset.key);if(n.dataset.key===focus)n.querySelector('summary')?.focus({preventScroll:true});}dates();window.scrollTo(0,y);last=html;}msg.textContent='';}catch{msg.textContent='Не вдалося оновити дані. Попереднє відображення може бути застарілим.';}finally{busy=false;}}document.querySelector('button').onclick=refresh;setInterval(refresh,30000);"""
 
-def page(snap, version):
-    return f'<!doctype html><html lang="uk"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>OZTA SMART</title><link rel="stylesheet" href="./style.css"></head><body><header><b>OZTA SMART</b><button type="button">Оновити</button></header><main><div id="content">{render(snap,version)}</div><div id="message" role="status"></div></main><script src="./app.js"></script></body></html>'
+def page(snap,version,state=None):
+    return f'<!doctype html><html lang="uk"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>OZTA SMART</title><link rel="stylesheet" href="./style.css"></head><body><header><div><strong>OZTA SMART</strong><small>Моніторинг накопичувачів · {e(version)}</small></div><button type="button">Оновити огляд</button></header><main><div id="content">{render(snap,version,state=state)}</div><div id="message" role="status"></div></main><script src="./app.js"></script></body></html>'
 
 class IngressHandler(BaseHTTPRequestHandler):
     def setup(self):
@@ -140,8 +237,8 @@ class IngressHandler(BaseHTTPRequestHandler):
         self.end_headers();self.wfile.write(data)
     def do_GET(self):
         if self.client_address[0]!=SUPERVISOR: return self.send(403,"Forbidden")
-        if self.path=="/": return self.send(200,page(self.server.collector.get(),self.server.version),"text/html; charset=utf-8")
-        if self.path=="/overview":return self.send(200,render(self.server.collector.get(),self.server.version),"text/html; charset=utf-8")
+        if self.path=="/": return self.send(200,page(self.server.collector.get(),self.server.version,self.server.collector.get_panel_state()),"text/html; charset=utf-8")
+        if self.path=="/overview":return self.send(200,render(self.server.collector.get(),self.server.version,state=self.server.collector.get_panel_state()),"text/html; charset=utf-8")
         if self.path=="/style.css":return self.send(200,STYLE,"text/css; charset=utf-8")
         if self.path=="/app.js":return self.send(200,SCRIPT,"text/javascript; charset=utf-8")
         return self.send(404,"Not found")

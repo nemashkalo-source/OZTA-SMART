@@ -18,7 +18,7 @@ import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
-VERSION = "0.2.4"
+VERSION = "0.2.5"
 PROTOCOL = 1
 PORT = 9108
 LOG = logging.getLogger("ozta-smart")
@@ -255,7 +255,7 @@ def read_device(path, detected_type, protocol="", preferred=None, active_read=Fa
 class Collector:
     def __init__(self, config):
         self.config=config; self.lock=threading.Lock(); self.snapshot=None; self.previous={}
-        self.host_id=config["host_id"]; self.interval=config.get("interval",300); self.preferred={}; self.last_diagnostics={}
+        self.host_id=config["host_id"]; self.interval=config.get("interval",300); self.preferred={}; self.last_diagnostics={}; self.panel_state=None
     def scan(self):
         j,code=run_smart(["--scan","-j"],30)
         if code!=0 or not isinstance(j,dict):
@@ -308,6 +308,10 @@ class Collector:
             time.sleep(self.interval)
     def get(self):
         with self.lock: return self.snapshot
+    def set_panel_state(self,state):
+        with self.lock: self.panel_state=(time.time(),state)
+    def get_panel_state(self):
+        with self.lock:return self.panel_state
 
 class Server(HTTPServer):
     allow_reuse_address=True
@@ -343,8 +347,30 @@ class Handler(BaseHTTPRequestHandler):
         if snap is None or time.time()-snap["generated_at"]>max(900,3*snap["interval"]):
             self.respond(503,{"error":"data_not_ready"}); return
         self.respond(200,snap)
-    def do_POST(self): self.respond(405,{"error":"read_only"})
-    do_PUT=do_POST; do_DELETE=do_POST; do_PATCH=do_POST
+    def do_POST(self):
+        # Only internal HAOS agent accepts a strictly bounded display payload.
+        # Remote Linux agents stay entirely read-only.
+        if not self.server.cfg.get("local") or self.path!="/v1/panel-state":
+            return self.respond(405,{"error":"read_only"})
+        sent=self.headers.get("Authorization","")
+        if not hmac.compare_digest(sent.encode(),("Bearer "+self.server.cfg["token"]).encode()):
+            return self.respond(401,{"error":"unauthorized"})
+        from panel_data import validate_panel,MAX_BYTES
+        from protocol import ProtocolError
+        try:
+            if self.headers.get("Transfer-Encoding") or self.headers.get_content_type()!="application/json":
+                raise ValueError("content type")
+            n=int(self.headers.get("Content-Length","0"))
+            if not 0<n<=MAX_BYTES:raise ValueError("size")
+            body=self.rfile.read(n)
+            if len(body)!=n:raise ValueError("truncated")
+            state=validate_panel(json.loads(body),self.server.cfg["host_id"])
+        except (ValueError,TypeError,KeyError,ProtocolError,OSError,RecursionError,OverflowError):
+            return self.respond(400,{"error":"invalid_panel_data"})
+        self.server.collector.set_panel_state(state)
+        return self.respond(200,{"ok":True})
+    def reject(self):return self.respond(405,{"error":"read_only"})
+    do_PUT=reject; do_DELETE=reject; do_PATCH=reject
 
 def local_config():
     options=json.loads(Path("/data/options.json").read_text())
