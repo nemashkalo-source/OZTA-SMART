@@ -18,7 +18,7 @@ import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
-VERSION = "0.2.3"
+VERSION = "0.2.4"
 PROTOCOL = 1
 PORT = 9108
 LOG = logging.getLogger("ozta-smart")
@@ -49,6 +49,38 @@ def run_smart(args, timeout=18):
         return json.loads(p.stdout), p.returncode
     except (OSError, subprocess.TimeoutExpired, ValueError, UnicodeDecodeError):
         return {}, 255
+
+def io_diagnostic(info, rc):
+    messages = " ".join(str(m.get("string", "")) for m in info.get("smartctl", {}).get("messages", []) if isinstance(m, dict)).lower()
+    tags = []
+    for terms, label in [
+            (("permission denied", "operation not permitted", "access denied"), "відмова в доступі"),
+            (("identity", "identify"), "помилка ідентифікації"),
+            (("unsupported", "not supported", "unknown device type"), "не підтримується"),
+            (("checksum",), "контрольна сума"),
+            (("standby", "sleep"), "очікування"),
+            (("error", "failed"), "помилка команди")]:
+        if any(term in messages for term in terms): tags.append(label)
+    return ",".join(tags) or ("тайм-аут/помилка JSON" if rc == 255 else "без уточнення")
+
+def capability_status():
+    try:
+        cap = int(next(line.split()[1] for line in Path("/proc/self/status").read_text().splitlines()
+                       if line.startswith("CapEff:")), 16)
+        return f"SYS_RAWIO={'так' if cap & (1 << 17) else 'ні'}; SYS_ADMIN={'так' if cap & (1 << 21) else 'ні'}"
+    except (OSError, ValueError, StopIteration, IndexError):
+        return "ефективні дозволи невідомі"
+
+def ata_attributes(j):
+    result = []
+    for row in (j.get("ata_smart_attributes", {}).get("table", []) or [])[:256]:
+        if not isinstance(row, dict) or integer(row.get("id")) is None: continue
+        raw = row.get("raw") or {}
+        result.append({"id": row["id"], "name": string(row.get("name"), 100),
+                       "value": integer(row.get("value")), "worst": integer(row.get("worst")),
+                       "threshold": integer(row.get("thresh")),
+                       "raw": string(raw.get("string"), 100) or integer(raw.get("value"))})
+    return result
 
 def read_os():
     try:
@@ -138,7 +170,8 @@ def parse_disk(j, code, device, kind):
             m["data_written_bytes" if "written" in name else "data_read_bytes"]=n*block
     if state in ("standby","unavailable"): m={}
     return {"id":stable_id(j,device,kind),"path":device,"model":model,"kind":media,
-            "read_status":state,"metrics":m}
+            "read_status":state,"metrics":m,
+            "attributes":ata_attributes(j) if state not in ("standby","unavailable") else []}
 
 def unescape_mount(s):
     return re.sub(r"\\([0-7]{3})",lambda m:chr(int(m.group(1),8)),s)
@@ -177,12 +210,17 @@ def nonrotating(path):
     except (OSError,UnicodeError):
         return False
 
-def read_device(path, detected_type, protocol="", preferred=None, active_read=False):
+def read_device(path, detected_type, protocol="", preferred=None, active_read=False, diagnostics=None):
     """Read-only SMART, use bounded retries when discovery gives a generic SCSI type."""
     modes=[preferred or detected_type, detected_type]
     fallback=(re.fullmatch(r"/dev/sd[a-z]+",path) is not None and
               detected_type in ("auto","scsi","ata","sat","sat,12","sat,16"))
-    if fallback: modes.extend(("auto","sat","ata"))
+    if fallback:
+        # For a nonrotating direct SATA path the unopened scan may report
+        # generic SCSI even though the kernel supports SAT pass-through.
+        if active_read and detected_type in ("scsi","auto") and not preferred:
+            modes.insert(0,"sat")
+        modes.extend(("auto","sat","ata","sat,12","sat,16"))
     candidates=[]; attempted=set()
     def merit(d):
         m=d["metrics"]
@@ -198,6 +236,7 @@ def read_device(path, detected_type, protocol="", preferred=None, active_read=Fa
             args+=["-n","standby,3"]
         info,rc=run_smart([*args,path])
         if not isinstance(info,dict): info={}
+        if diagnostics is not None: diagnostics.append((mode,rc,io_diagnostic(info,rc)))
         # Use the detected type for identity, regardless of fallback mode.
         d=parse_disk(info,rc,path,detected_type)
         if d["read_status"]=="standby":
@@ -232,13 +271,16 @@ class Collector:
                 or (path,kind) in seen): continue
             seen.add((path,kind))
             active_read=nonrotating(path) or path in self.config.get("active_read_devices",[])
-            d,info,mode,rc=read_device(path,kind,spec.get("protocol",""),self.preferred.get((path,kind)),active_read)
+            attempts=[]
+            d,info,mode,rc=read_device(path,kind,spec.get("protocol",""),self.preferred.get((path,kind)),active_read,attempts)
             disk=d
             if disk["read_status"]=="ok":
                 self.preferred[(path,kind)]=mode
             diag=(kind,mode,rc,disk["model"],disk["read_status"],len(disk["metrics"]), "без перевірки очікування" if active_read else "звичайний режим")
             if self.last_diagnostics.get((path,kind))!=diag:
                 LOG.info("SMART %s: тип %s → %s; код %d; модель %s; стан %s; показників %d; %s",path,*diag)
+                if disk["read_status"] not in ("ok","standby"):
+                    LOG.warning("SMART %s — спроби: %s",path,"; ".join(f"{m}: {rc} ({why})" for m,rc,why in attempts))
                 self.last_diagnostics[(path,kind)]=diag
             old=self.previous.get((path,kind))
             if old and disk["read_status"] in ("standby","unavailable") and not info.get("serial_number"):
@@ -342,7 +384,12 @@ def main():
         ctx.load_cert_chain(cfg["cert"],cfg["key"])
     collector=Collector(cfg)
     server=Server((cfg["bind"],cfg["port"]),collector,cfg,ctx)
-    if cfg.get("local"): LOG.info("Внутрішня адреса HAOS: %s",socket.gethostname())
+    if cfg.get("local"):
+        from panel import start_panel
+        LOG.info("Внутрішня адреса HAOS: %s",socket.gethostname())
+        LOG.info("Доступ до обладнання: %s",capability_status())
+        start_panel(collector, VERSION)
+        LOG.info("Вебінтерфейс HA Ingress: порт 8099")
     threading.Thread(target=collector.loop,daemon=True).start()
     LOG.info("OZTA SMART %s: порт %d, інтервал %d с; лише читання",VERSION,cfg["port"],cfg["interval"])
     server.serve_forever(poll_interval=1)
