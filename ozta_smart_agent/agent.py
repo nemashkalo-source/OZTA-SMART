@@ -18,7 +18,7 @@ import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
-VERSION = "0.2.1"
+VERSION = "0.2.2"
 PROTOCOL = 1
 PORT = 9108
 LOG = logging.getLogger("ozta-smart")
@@ -103,12 +103,22 @@ def parse_disk(j, code, device, kind):
     if isinstance(passed,bool) and state not in ("standby","unavailable"):
         m["smart_status"]="passed" if passed else "failed"
     elif code!=255 and code>=0 and code & 8 and state not in ("standby","unavailable"): m["smart_status"]="failed"
-    setnum("temperature",j.get("temperature",{}).get("current"))
+    temp=j.get("temperature",{}).get("current")
+    # Generic SCSI replies sometimes supply zero when no usable sensor was read.
+    if temp!=0 or state=="ok": setnum("temperature",temp)
     setnum("power_on_hours",j.get("power_on_time",{}).get("hours"))
     setnum("power_cycle_count",j.get("power_cycle_count"))
     for row in j.get("ata_smart_attributes",{}).get("table",[]) or []:
         key=METRICS.get(row.get("id"))
         if key: setnum(key,row.get("raw",{}).get("value"))
+        # PM851 uses 512-byte logical block counters, not GiB or NAND writes.
+        # Do not infer units or wear percentages for arbitrary vendor attributes.
+        if re.search(r"(?i)\bSamsung\s+SSD\s+PM851\b",model) and block==512:
+            n=integer(row.get("raw",{}).get("value"))
+            name=str(row.get("name","")).lower()
+            if n is not None:
+                if row.get("id")==241 and name=="total_lbas_written": m["data_written_bytes"]=n*512
+                if row.get("id")==242 and name=="total_lbas_read": m["data_read_bytes"]=n*512
     nv=j.get("nvme_smart_health_information_log",{}) or {}
     for key,out in [("temperature","temperature"),("power_on_hours","power_on_hours"),
                     ("power_cycles","power_cycle_count"),("percentage_used","wear_leveling_count"),
@@ -125,7 +135,7 @@ def parse_disk(j, code, device, kind):
         if "reallocated logical sectors" in name: m.setdefault("reallocated_sector_count",n)
         if "reported uncorrectable errors" in name: m.setdefault("reported_uncorrectable_errors",n)
         if block and ("logical sectors written" in name or "logical sectors read" in name):
-            m.setdefault("data_written_bytes" if "written" in name else "data_read_bytes",n*block)
+            m["data_written_bytes" if "written" in name else "data_read_bytes"]=n*block
     if state in ("standby","unavailable"): m={}
     return {"id":stable_id(j,device,kind),"path":device,"model":model,"kind":media,
             "read_status":state,"metrics":m}
@@ -133,7 +143,7 @@ def parse_disk(j, code, device, kind):
 def unescape_mount(s):
     return re.sub(r"\\([0-7]{3})",lambda m:chr(int(m.group(1),8)),s)
 
-def filesystems():
+def filesystems(local=False):
     """Only local filesystem types; no remote network mounts or container overlays."""
     result=[]
     try: lines=Path("/proc/self/mountinfo").read_text().splitlines()
@@ -144,6 +154,9 @@ def filesystems():
             fs,source,*_=b.split()
             mp=unescape_mount(a.split()[4]); source=unescape_mount(source)
             if fs not in FS_TYPES or mp.startswith(("/var/lib/docker/","/var/lib/containers/")): continue
+            # HAOS: monitor the actual backing filesystem of the app's /data
+            # bind mount, never container overlay or inferred host root.
+            if local and mp!="/data": continue
             if len(result)>=128: break
             v=os.statvfs(mp)
             total=v.f_blocks*v.f_frsize; used=max(0,total-v.f_bfree*v.f_frsize); avail=max(0,v.f_bavail*v.f_frsize)
@@ -155,10 +168,46 @@ def filesystems():
         except (ValueError,IndexError,OSError): continue
     return result
 
+def read_device(path, detected_type, protocol="", preferred=None):
+    """Read-only SMART, use bounded retries when discovery gives a generic SCSI type."""
+    modes=[preferred or detected_type, detected_type]
+    fallback=(re.fullmatch(r"/dev/sd[a-z]+",path) is not None and
+              detected_type in ("auto","scsi","ata","sat","sat,12","sat,16"))
+    if fallback: modes.extend(("auto","sat","ata"))
+    candidates=[]; attempted=set()
+    def merit(d):
+        m=d["metrics"]
+        return (d["read_status"] in ("ok","partial"), d["model"]!=path,
+                "smart_status" in m, d["read_status"]=="ok", len(m))
+    for mode in modes:
+        if mode in attempted: continue
+        attempted.add(mode)
+        args=["-a","-j","-d",mode]
+        # Avoid waking ATA/SAT HDDs where the device supports the power check.
+        # SCSI and NVMe have their own command sets.
+        if mode not in ("scsi","nvme") and not mode.startswith("nvme,") and protocol!="NVMe":
+            args+=["-n","standby,3"]
+        info,rc=run_smart([*args,path])
+        if not isinstance(info,dict): info={}
+        # Use the detected type for identity, regardless of fallback mode.
+        d=parse_disk(info,rc,path,detected_type)
+        if d["read_status"]=="standby":
+            return d,info,mode,rc
+        candidates.append((d,info,mode,rc))
+        if d["read_status"]=="ok" and d["model"]!=path:
+            break
+        if not fallback: break
+    best=max(candidates,key=lambda c:merit(c[0]))
+    d,info,mode,rc=best
+    # Never lose a SMART failure observed during the same discovery/read cycle.
+    if any(x[0]["metrics"].get("smart_status")=="failed" for x in candidates):
+        if d["read_status"] in ("ok","partial"): d["metrics"]["smart_status"]="failed"
+    return d,info,mode,rc
+
 class Collector:
     def __init__(self, config):
         self.config=config; self.lock=threading.Lock(); self.snapshot=None; self.previous={}
-        self.host_id=config["host_id"]; self.interval=config.get("interval",300)
+        self.host_id=config["host_id"]; self.interval=config.get("interval",300); self.preferred={}; self.last_diagnostics={}
     def scan(self):
         j,code=run_smart(["--scan","-j"],30)
         if code!=0 or not isinstance(j,dict):
@@ -173,12 +222,14 @@ class Collector:
                 or not isinstance(kind,str) or not TYPE_RE.fullmatch(kind)
                 or (path,kind) in seen): continue
             seen.add((path,kind))
-            args=["-a","-j","-d",kind]
-            # NVMe doesn't support ATA standby check; for ATA/SAT avoid intentional wakeup.
-            if kind!="nvme" and spec.get("protocol","")!="NVMe": args+=["-n","standby,3"]
-            info,rc=run_smart([*args,path])
-            if not isinstance(info,dict): info={}
-            disk=parse_disk(info,rc,path,kind)
+            d,info,mode,rc=read_device(path,kind,spec.get("protocol",""),self.preferred.get((path,kind)))
+            disk=d
+            if disk["read_status"]=="ok":
+                self.preferred[(path,kind)]=mode
+            diag=(kind,mode,rc,disk["model"],disk["read_status"],len(disk["metrics"]))
+            if self.last_diagnostics.get((path,kind))!=diag:
+                LOG.info("SMART %s: тип %s → %s; код %d; модель %s; стан %s; показників %d",path,*diag)
+                self.last_diagnostics[(path,kind)]=diag
             old=self.previous.get((path,kind))
             if old and disk["read_status"] in ("standby","unavailable") and not info.get("serial_number"):
                 disk.update({"id":old["id"],"model":old["model"],"kind":old["kind"]})
@@ -192,7 +243,7 @@ class Collector:
         return {"protocol":PROTOCOL,"version":VERSION,"host_id":self.host_id,
                 "name":self.config["name"],"os":"Home Assistant OS" if self.config.get("local") else read_os(),
                 "generated_at":int(time.time()),"interval":self.interval,
-                "disks":list(by_id.values()),"filesystems":filesystems() if not self.config.get("local") else []}
+                "disks":list(by_id.values()),"filesystems":filesystems(local=self.config.get("local",False))}
     def loop(self):
         while True:
             try:
