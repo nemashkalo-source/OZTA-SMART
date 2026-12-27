@@ -18,7 +18,7 @@ import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
-VERSION = "0.2.2"
+VERSION = "0.2.3"
 PROTOCOL = 1
 PORT = 9108
 LOG = logging.getLogger("ozta-smart")
@@ -168,7 +168,16 @@ def filesystems(local=False):
         except (ValueError,IndexError,OSError): continue
     return result
 
-def read_device(path, detected_type, protocol="", preferred=None):
+def nonrotating(path):
+    """Return True only when the kernel identifies a nonrotating block device."""
+    if not re.fullmatch(r"/dev/(?:sd[a-z]+|nvme[0-9]+n[0-9]+)",path):
+        return False
+    try:
+        return (Path("/sys/class/block")/Path(path).name/"queue/rotational").read_text().strip()=="0"
+    except (OSError,UnicodeError):
+        return False
+
+def read_device(path, detected_type, protocol="", preferred=None, active_read=False):
     """Read-only SMART, use bounded retries when discovery gives a generic SCSI type."""
     modes=[preferred or detected_type, detected_type]
     fallback=(re.fullmatch(r"/dev/sd[a-z]+",path) is not None and
@@ -185,7 +194,7 @@ def read_device(path, detected_type, protocol="", preferred=None):
         args=["-a","-j","-d",mode]
         # Avoid waking ATA/SAT HDDs where the device supports the power check.
         # SCSI and NVMe have their own command sets.
-        if mode not in ("scsi","nvme") and not mode.startswith("nvme,") and protocol!="NVMe":
+        if not active_read and mode not in ("scsi","nvme") and not mode.startswith("nvme,") and protocol!="NVMe":
             args+=["-n","standby,3"]
         info,rc=run_smart([*args,path])
         if not isinstance(info,dict): info={}
@@ -222,13 +231,14 @@ class Collector:
                 or not isinstance(kind,str) or not TYPE_RE.fullmatch(kind)
                 or (path,kind) in seen): continue
             seen.add((path,kind))
-            d,info,mode,rc=read_device(path,kind,spec.get("protocol",""),self.preferred.get((path,kind)))
+            active_read=nonrotating(path) or path in self.config.get("active_read_devices",[])
+            d,info,mode,rc=read_device(path,kind,spec.get("protocol",""),self.preferred.get((path,kind)),active_read)
             disk=d
             if disk["read_status"]=="ok":
                 self.preferred[(path,kind)]=mode
-            diag=(kind,mode,rc,disk["model"],disk["read_status"],len(disk["metrics"]))
+            diag=(kind,mode,rc,disk["model"],disk["read_status"],len(disk["metrics"]), "без перевірки очікування" if active_read else "звичайний режим")
             if self.last_diagnostics.get((path,kind))!=diag:
-                LOG.info("SMART %s: тип %s → %s; код %d; модель %s; стан %s; показників %d",path,*diag)
+                LOG.info("SMART %s: тип %s → %s; код %d; модель %s; стан %s; показників %d; %s",path,*diag)
                 self.last_diagnostics[(path,kind)]=diag
             old=self.previous.get((path,kind))
             if old and disk["read_status"] in ("standby","unavailable") and not info.get("serial_number"):
@@ -300,7 +310,8 @@ def local_config():
     if not identity.exists():
         identity.write_text(secrets.token_hex(16)); identity.chmod(0o600)
     return {"local":True,"bind":"0.0.0.0","port":PORT,"token":options.get("token",""),
-            "interval":options.get("interval",300),"name":"HAOS","host_id":identity.read_text().strip()}
+            "interval":options.get("interval",300),"name":"HAOS","host_id":identity.read_text().strip(),
+            "active_read_devices": [x.strip() for x in (options.get("active_read_devices") or "").split(",") if x.strip()]}
 
 def validate(cfg):
     token=cfg.get("token","")
@@ -308,6 +319,9 @@ def validate(cfg):
         raise ValueError("Токен: 32–128 символів A-Z, a-z, 0-9, _ або -.")
     if not re.fullmatch(r"[a-f0-9]{32}",cfg.get("host_id","")): raise ValueError("Неправильний ID агента")
     if not 60<=cfg.get("interval",0)<=3600: raise ValueError("Інтервал: 60–3600 секунд")
+    active=cfg.get("active_read_devices",[])
+    if not isinstance(active,list) or len(active)>16 or not all(isinstance(x,str) and re.fullmatch(r"/dev/sd[a-z]+",x) for x in active):
+        raise ValueError("Пристрої активного зчитування: /dev/sda, /dev/sdb тощо.")
     if not cfg.get("local"):
         ip=ipaddress.ip_address(cfg["bind"])
         if ip.version!=4 or not ip.is_private or ip.is_unspecified or ip.is_loopback or ip.is_multicast or ip.is_reserved:
