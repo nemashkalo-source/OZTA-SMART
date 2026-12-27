@@ -1,0 +1,17 @@
+{
+  "domain": "ozta_smart",
+  "name": "OZTA SMART",
+  "version": "0.2.1",
+  "config_flow": true,
+  "iot_class": "local_polling",
+  "integration_type": "hub",
+  "codeowners": [
+    "@nemashkalo-source"
+  ],
+  "requirements": [],
+  "documentation": "https://github.com/nemashkalo-source/OZTA-SMART",
+  "issue_tracker": "https://github.com/nemashkalo-source/OZTA-SMART/issues",
+  "dependencies": [
+    "http"
+  ]
+}

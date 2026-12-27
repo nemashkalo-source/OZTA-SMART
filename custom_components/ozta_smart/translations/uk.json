@@ -1,0 +1,187 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "OZTA SMART",
+        "description": "Оберіть машину для моніторингу.",
+        "menu_options": {
+          "local": "Локальні диски HAOS",
+          "remote": "Інша машина за IP"
+        }
+      },
+      "local": {
+        "title": "Локальні накопичувачі HAOS",
+        "description": "У журналі локального додатка скопіюйте внутрішню адресу (без порту) та введіть той самий токен.",
+        "data": {
+          "name": "Назва машини",
+          "token": "Токен підключення",
+          "host": "Внутрішня адреса з журналу агента"
+        }
+      },
+      "remote": {
+        "title": "Додати машину",
+        "description": "Введіть параметри, які показав встановлений Linux-агент.",
+        "data": {
+          "name": "Назва машини",
+          "token": "Токен підключення",
+          "host": "IP-адреса машини",
+          "port": "Порт",
+          "fingerprint": "Відбиток TLS SHA-256"
+        }
+      },
+      "reconfigure": {
+        "title": "Змінити підключення",
+        "data": {
+          "name": "Назва машини",
+          "token": "Токен підключення",
+          "host": "Адреса машини (IP або внутрішня адреса HAOS)",
+          "port": "Порт",
+          "fingerprint": "Відбиток TLS SHA-256"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Підтвердити підключення",
+        "data": {
+          "name": "Назва машини",
+          "token": "Токен підключення",
+          "host": "Адреса машини (IP або внутрішня адреса HAOS)",
+          "port": "Порт",
+          "fingerprint": "Відбиток TLS SHA-256"
+        }
+      }
+    },
+    "error": {
+      "invalid_auth": "Неправильний токен.",
+      "invalid_certificate": "Відбиток TLS не збігається. Перевірте на машині.",
+      "cannot_connect": "Не вдалося отримати дані агента. Перевірте IP, порт і службу.",
+      "not_ready": "Дочекайтеся завершення першого зчитування SMART.",
+      "invalid_input": "Перевірте введені параметри.",
+      "wrong_agent": "Це інша машина. Параметри не змінено."
+    },
+    "abort": {
+      "already_configured": "Машину вже додано.",
+      "reconfigure_successful": "Підключення оновлено.",
+      "reauth_successful": "Підключення оновлено."
+    }
+  },
+  "entity": {
+    "sensor": {
+      "agent_status": {
+        "name": "Зв’язок",
+        "state": {
+          "online": "На зв’язку"
+        }
+      },
+      "agent_version": {
+        "name": "Версія агента"
+      },
+      "os": {
+        "name": "Операційна система"
+      },
+      "attention_needed": {
+        "name": "Стан накопичувача",
+        "state": {
+          "no": "Норма",
+          "maybe": "Потребує уваги",
+          "yes": "Критичний стан",
+          "unsupported": "SMART не підтримується",
+          "unknown": "Немає даних"
+        }
+      },
+      "read_status": {
+        "name": "Стан зчитування SMART",
+        "state": {
+          "ok": "Зчитано",
+          "standby": "Очікування",
+          "unsupported": "Не підтримується",
+          "partial": "Неповні дані",
+          "unavailable": "Недоступний"
+        }
+      },
+      "smart_status": {
+        "name": "Загальна перевірка SMART",
+        "state": {
+          "passed": "Пройдено",
+          "failed": "Не пройдено"
+        }
+      },
+      "temperature": {
+        "name": "Температура"
+      },
+      "power_on_hours": {
+        "name": "Напрацювання"
+      },
+      "capacity_bytes": {
+        "name": "Ємність"
+      },
+      "wear_leveling_count": {
+        "name": "Використаний ресурс SSD"
+      },
+      "reallocated_sector_count": {
+        "name": "Перепризначені сектори"
+      },
+      "reported_uncorrectable_errors": {
+        "name": "Невиправні помилки"
+      },
+      "offline_uncorrectable": {
+        "name": "Невиправні сектори"
+      },
+      "reallocated_event_count": {
+        "name": "Події перепризначення"
+      },
+      "current_pending_sector_count": {
+        "name": "Нестабільні сектори"
+      },
+      "power_cycle_count": {
+        "name": "Цикли живлення"
+      },
+      "spin_retry_count": {
+        "name": "Повторні спроби розкручування"
+      },
+      "command_timeout": {
+        "name": "Тайм-аут команд (RAW)"
+      },
+      "available_spare": {
+        "name": "Доступний резерв"
+      },
+      "available_spare_threshold": {
+        "name": "Мінімальний резерв"
+      },
+      "unsafe_shutdowns": {
+        "name": "Некоректні вимкнення"
+      },
+      "critical_warning": {
+        "name": "Код критичного попередження NVMe"
+      },
+      "media_errors": {
+        "name": "Помилки носія"
+      },
+      "data_written_bytes": {
+        "name": "Записано даних"
+      },
+      "data_read_bytes": {
+        "name": "Прочитано даних"
+      },
+      "disk_usage": {
+        "name": "Заповнення файлової системи"
+      }
+    },
+    "binary_sensor": {
+      "problem": {
+        "name": "Попередження SMART"
+      }
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Пороги попереджень",
+        "data": {
+          "temperature_warning": "Температура (°C)",
+          "wear_warning": "Використаний ресурс (%)",
+          "command_timeout_warning": "Тайм-аут команд (RAW)"
+        }
+      }
+    }
+  }
+}

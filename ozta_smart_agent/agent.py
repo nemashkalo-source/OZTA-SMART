@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+"""OZTA SMART: fixed, read-only hardware collector; no remote execution."""
+import argparse
+import hashlib
+import hmac
+import ipaddress
+import json
+import logging
+import os
+import platform
+import re
+import secrets
+import ssl
+import socket
+import subprocess
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+VERSION = "0.2.1"
+PROTOCOL = 1
+PORT = 9108
+LOG = logging.getLogger("ozta-smart")
+SMARTCTL = "/usr/sbin/smartctl"
+METRICS = {5:"reallocated_sector_count", 187:"reported_uncorrectable_errors",
+           188:"command_timeout", 196:"reallocated_event_count",
+           197:"current_pending_sector_count", 198:"offline_uncorrectable",
+           10:"spin_retry_count", 12:"power_cycle_count"}
+FS_TYPES = {"ext2","ext3","ext4","xfs","btrfs","zfs","vfat","exfat","ntfs","ntfs3","f2fs"}
+DEVICE_RE = re.compile(r"/dev/[A-Za-z0-9_./-]+\Z")
+TYPE_RE = re.compile(r"[A-Za-z0-9_,+.-]{1,80}\Z")
+
+def integer(value):
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0 or value > (1<<64)-1:
+        return None
+    return value
+
+def string(value, limit=160):
+    return str(value or "")[:limit]
+
+def run_smart(args, timeout=18):
+    """Never use a shell. No smartctl write/enable/test actions."""
+    try:
+        p = subprocess.run([SMARTCTL, *args], capture_output=True, timeout=timeout,
+                           env={**os.environ,"LC_ALL":"C"}, check=False)
+        if len(p.stdout)>8*1024*1024:
+            raise ValueError("oversized SMART response")
+        return json.loads(p.stdout), p.returncode
+    except (OSError, subprocess.TimeoutExpired, ValueError, UnicodeDecodeError):
+        return {}, 255
+
+def read_os():
+    try:
+        for line in Path("/etc/os-release").read_text().splitlines():
+            if line.startswith("PRETTY_NAME="): return line.split("=",1)[1].strip('"')
+    except OSError: pass
+    return platform.system()
+
+def stable_id(info, device, kind):
+    # Hash identifiers rather than transmitting serial number or WWN.
+    wwn=info.get("wwn")
+    serial=info.get("serial_number")
+    identity=json.dumps(wwn, sort_keys=True) if isinstance(wwn,dict) and wwn else str(serial or "")
+    model=string(info.get("model_name") or info.get("model_number") or info.get("product"))
+    return hashlib.sha256((kind+"|"+(model+"|"+identity if identity else device)).encode()).hexdigest()[:32]
+
+def stat_rows(j):
+    for page in j.get("ata_device_statistics",{}).get("pages",[]) or []:
+        for row in page.get("table",[]) or []:
+            flags=row.get("flags",{})
+            if not isinstance(flags,dict) or flags.get("valid") is not False:
+                yield str(row.get("name","")).lower(), integer(row.get("value"))
+
+def parse_disk(j, code, device, kind):
+    m={}
+    def setnum(key,val):
+        n=integer(val)
+        if n is not None: m[key]=n
+    model=string(j.get("model_name") or j.get("model_number") or j.get("product") or device)
+    capacity=integer(j.get("user_capacity",{}).get("bytes"))
+    block=integer(j.get("logical_block_size"))
+    if capacity is not None: m["capacity_bytes"]=capacity
+    rot=integer(j.get("rotation_rate"))
+    protocol=j.get("device",{}).get("protocol","")
+    media="nvme" if protocol=="NVMe" or kind=="nvme" else "ssd" if rot==0 else "hdd" if rot else "unknown"
+    power=string(j.get("power_mode")).lower()
+    messages=j.get("smartctl",{}).get("messages",[]) or []
+    sleeping=code==3 and ("standby" in power or "sleep" in power or
+              any("standby" in str(msg.get("string","")).lower() or "sleep" in str(msg.get("string","")).lower() for msg in messages))
+    if sleeping:
+        state="standby"
+    elif not j or code<0 or code & 3:
+        state="unavailable"
+    elif code & 4:
+        # A failed SMART command must never be interpreted as a healthy disk.
+        state="partial"
+    elif isinstance(j.get("smart_status",{}).get("passed"),bool):
+        state="ok"
+    else:
+        state="unsupported"
+    passed=j.get("smart_status",{}).get("passed")
+    if isinstance(passed,bool) and state not in ("standby","unavailable"):
+        m["smart_status"]="passed" if passed else "failed"
+    elif code!=255 and code>=0 and code & 8 and state not in ("standby","unavailable"): m["smart_status"]="failed"
+    setnum("temperature",j.get("temperature",{}).get("current"))
+    setnum("power_on_hours",j.get("power_on_time",{}).get("hours"))
+    setnum("power_cycle_count",j.get("power_cycle_count"))
+    for row in j.get("ata_smart_attributes",{}).get("table",[]) or []:
+        key=METRICS.get(row.get("id"))
+        if key: setnum(key,row.get("raw",{}).get("value"))
+    nv=j.get("nvme_smart_health_information_log",{}) or {}
+    for key,out in [("temperature","temperature"),("power_on_hours","power_on_hours"),
+                    ("power_cycles","power_cycle_count"),("percentage_used","wear_leveling_count"),
+                    ("media_errors","media_errors"),("critical_warning","critical_warning"),
+                    ("available_spare","available_spare"),("available_spare_threshold","available_spare_threshold"),
+                    ("unsafe_shutdowns","unsafe_shutdowns")]:
+        setnum(out,nv.get(key))
+    for key,out in [("data_units_written","data_written_bytes"),("data_units_read","data_read_bytes")]:
+        n=integer(nv.get(key))
+        if n is not None: m[out]=n*512000
+    for name,n in stat_rows(j):
+        if n is None: continue
+        if "percentage used endurance indicator" in name: m.setdefault("wear_leveling_count",n)
+        if "reallocated logical sectors" in name: m.setdefault("reallocated_sector_count",n)
+        if "reported uncorrectable errors" in name: m.setdefault("reported_uncorrectable_errors",n)
+        if block and ("logical sectors written" in name or "logical sectors read" in name):
+            m.setdefault("data_written_bytes" if "written" in name else "data_read_bytes",n*block)
+    if state in ("standby","unavailable"): m={}
+    return {"id":stable_id(j,device,kind),"path":device,"model":model,"kind":media,
+            "read_status":state,"metrics":m}
+
+def unescape_mount(s):
+    return re.sub(r"\\([0-7]{3})",lambda m:chr(int(m.group(1),8)),s)
+
+def filesystems():
+    """Only local filesystem types; no remote network mounts or container overlays."""
+    result=[]
+    try: lines=Path("/proc/self/mountinfo").read_text().splitlines()
+    except OSError: return result
+    for line in lines:
+        try:
+            a,b=line.split(" - ",1)
+            fs,source,*_=b.split()
+            mp=unescape_mount(a.split()[4]); source=unescape_mount(source)
+            if fs not in FS_TYPES or mp.startswith(("/var/lib/docker/","/var/lib/containers/")): continue
+            if len(result)>=128: break
+            v=os.statvfs(mp)
+            total=v.f_blocks*v.f_frsize; used=max(0,total-v.f_bfree*v.f_frsize); avail=max(0,v.f_bavail*v.f_frsize)
+            if total<=0: continue
+            ident=hashlib.sha256((mp+"|"+source).encode()).hexdigest()[:32]
+            result.append({"id":ident,"mountpoint":mp[:512],"device":source[:256],"fstype":fs,
+                           "total_bytes":total,"used_bytes":used,"available_bytes":avail,
+                           "percent":round(100*used/total,1)})
+        except (ValueError,IndexError,OSError): continue
+    return result
+
+class Collector:
+    def __init__(self, config):
+        self.config=config; self.lock=threading.Lock(); self.snapshot=None; self.previous={}
+        self.host_id=config["host_id"]; self.interval=config.get("interval",300)
+    def scan(self):
+        j,code=run_smart(["--scan","-j"],30)
+        if code!=0 or not isinstance(j,dict):
+            raise RuntimeError("smartctl discovery failed")
+        detected=j.get("devices",[])
+        if not isinstance(detected,list): raise RuntimeError("invalid device list")
+        disks=[]; seen=set(); next_previous={}
+        for spec in detected[:64]:
+            if not isinstance(spec,dict): continue
+            path=spec.get("name",""); kind=spec.get("type","")
+            if (not isinstance(path,str) or not DEVICE_RE.fullmatch(path) or ".." in path.split("/")
+                or not isinstance(kind,str) or not TYPE_RE.fullmatch(kind)
+                or (path,kind) in seen): continue
+            seen.add((path,kind))
+            args=["-a","-j","-d",kind]
+            # NVMe doesn't support ATA standby check; for ATA/SAT avoid intentional wakeup.
+            if kind!="nvme" and spec.get("protocol","")!="NVMe": args+=["-n","standby,3"]
+            info,rc=run_smart([*args,path])
+            if not isinstance(info,dict): info={}
+            disk=parse_disk(info,rc,path,kind)
+            old=self.previous.get((path,kind))
+            if old and disk["read_status"] in ("standby","unavailable") and not info.get("serial_number"):
+                disk.update({"id":old["id"],"model":old["model"],"kind":old["kind"]})
+            next_previous[(path,kind)]=disk
+            disks.append(disk)
+        # If controllers present duplicate hardware identifiers, keep one device per ID.
+        by_id={}
+        for d in disks:
+            if d["id"] not in by_id or by_id[d["id"]]["read_status"]!="ok": by_id[d["id"]]=d
+        self.previous=next_previous
+        return {"protocol":PROTOCOL,"version":VERSION,"host_id":self.host_id,
+                "name":self.config["name"],"os":"Home Assistant OS" if self.config.get("local") else read_os(),
+                "generated_at":int(time.time()),"interval":self.interval,
+                "disks":list(by_id.values()),"filesystems":filesystems() if not self.config.get("local") else []}
+    def loop(self):
+        while True:
+            try:
+                snap=self.scan()
+                with self.lock: self.snapshot=snap
+                LOG.info("Оновлено: %d накопичувачів, %d файлових систем",len(snap["disks"]),len(snap["filesystems"]))
+            except Exception:
+                LOG.warning("Не вдалося оновити SMART; попередні дані не вважаються актуальними.")
+                with self.lock: self.snapshot=None
+            time.sleep(self.interval)
+    def get(self):
+        with self.lock: return self.snapshot
+
+class Server(HTTPServer):
+    allow_reuse_address=True
+    def __init__(self, addr, collector, cfg, ctx=None):
+        self.collector=collector; self.cfg=cfg; self.ctx=ctx
+        super().__init__(addr, Handler)
+    def get_request(self):
+        sock,addr=super().get_request()
+        sock.settimeout(5)
+        if self.ctx:
+            try: sock=self.ctx.wrap_socket(sock,server_side=True)
+            except (ssl.SSLError,OSError):
+                sock.close(); raise
+        return sock,addr
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version="HTTP/1.0"
+    server_version="OZTA-SMART"
+    sys_version=""
+    def log_message(self,*args): pass
+    def respond(self,code,body):
+        data=json.dumps(body,ensure_ascii=False,separators=(",",":")).encode()
+        self.send_response(code); self.send_header("Content-Type","application/json")
+        self.send_header("Cache-Control","no-store"); self.send_header("Content-Length",str(len(data)))
+        self.end_headers(); self.wfile.write(data)
+    def do_GET(self):
+        if self.path!="/v1/snapshot":
+            self.respond(404,{"error":"not_found"}); return
+        sent=self.headers.get("Authorization","")
+        if not hmac.compare_digest(sent.encode(),"Bearer ".encode()+self.server.cfg["token"].encode()):
+            self.respond(401,{"error":"unauthorized"}); return
+        snap=self.server.collector.get()
+        if snap is None or time.time()-snap["generated_at"]>max(900,3*snap["interval"]):
+            self.respond(503,{"error":"data_not_ready"}); return
+        self.respond(200,snap)
+    def do_POST(self): self.respond(405,{"error":"read_only"})
+    do_PUT=do_POST; do_DELETE=do_POST; do_PATCH=do_POST
+
+def local_config():
+    options=json.loads(Path("/data/options.json").read_text())
+    identity=Path("/data/host-id")
+    if not identity.exists():
+        identity.write_text(secrets.token_hex(16)); identity.chmod(0o600)
+    return {"local":True,"bind":"0.0.0.0","port":PORT,"token":options.get("token",""),
+            "interval":options.get("interval",300),"name":"HAOS","host_id":identity.read_text().strip()}
+
+def validate(cfg):
+    token=cfg.get("token","")
+    if not isinstance(token,str) or len(token)<32 or len(token)>128 or not re.fullmatch(r"[A-Za-z0-9_-]+",token):
+        raise ValueError("Токен: 32–128 символів A-Z, a-z, 0-9, _ або -.")
+    if not re.fullmatch(r"[a-f0-9]{32}",cfg.get("host_id","")): raise ValueError("Неправильний ID агента")
+    if not 60<=cfg.get("interval",0)<=3600: raise ValueError("Інтервал: 60–3600 секунд")
+    if not cfg.get("local"):
+        ip=ipaddress.ip_address(cfg["bind"])
+        if ip.version!=4 or not ip.is_private or ip.is_unspecified or ip.is_loopback or ip.is_multicast or ip.is_reserved:
+            raise ValueError("Потрібна приватна IPv4-адреса LAN.")
+        if not cfg.get("cert") or not cfg.get("key"): raise ValueError("TLS обов’язковий для LAN.")
+    return cfg
+
+def main():
+    parser=argparse.ArgumentParser()
+    parser.add_argument("--config",default="/etc/ozta-smart-agent/config.json")
+    parser.add_argument("--local",action="store_true")
+    args=parser.parse_args()
+    logging.basicConfig(level=logging.INFO,format="%(levelname)s %(message)s")
+    cfg=validate(local_config() if args.local else json.loads(Path(args.config).read_text()))
+    ctx=None
+    if not cfg.get("local"):
+        ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.minimum_version=ssl.TLSVersion.TLSv1_2
+        ctx.load_cert_chain(cfg["cert"],cfg["key"])
+    collector=Collector(cfg)
+    server=Server((cfg["bind"],cfg["port"]),collector,cfg,ctx)
+    if cfg.get("local"): LOG.info("Внутрішня адреса HAOS: %s",socket.gethostname())
+    threading.Thread(target=collector.loop,daemon=True).start()
+    LOG.info("OZTA SMART %s: порт %d, інтервал %d с; лише читання",VERSION,cfg["port"],cfg["interval"])
+    server.serve_forever(poll_interval=1)
+
+if __name__=="__main__": main()

@@ -1,0 +1,187 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "OZTA SMART",
+        "description": "Choose which machine to monitor.",
+        "menu_options": {
+          "local": "Local HAOS disks",
+          "remote": "Remote computer by IP"
+        }
+      },
+      "local": {
+        "title": "Local machine",
+        "description": "Copy the internal hostname from the local app log (without port) and enter the same token.",
+        "data": {
+          "name": "Machine name",
+          "token": "Access token",
+          "host": "Internal hostname from the agent log"
+        }
+      },
+      "remote": {
+        "title": "Connect a machine",
+        "description": "Enter values shown by the installed Linux agent.",
+        "data": {
+          "name": "Machine name",
+          "token": "Access token",
+          "host": "Private IPv4 address",
+          "port": "Port",
+          "fingerprint": "TLS SHA-256 fingerprint"
+        }
+      },
+      "reconfigure": {
+        "title": "Update connection",
+        "data": {
+          "name": "Machine name",
+          "token": "Access token",
+          "host": "Machine address (IP or internal HAOS hostname)",
+          "port": "Port",
+          "fingerprint": "TLS SHA-256 fingerprint"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Confirm agent credentials",
+        "data": {
+          "name": "Machine name",
+          "token": "Access token",
+          "host": "Machine address (IP or internal HAOS hostname)",
+          "port": "Port",
+          "fingerprint": "TLS SHA-256 fingerprint"
+        }
+      }
+    },
+    "error": {
+      "invalid_auth": "Invalid access token.",
+      "invalid_certificate": "TLS fingerprint mismatch.",
+      "cannot_connect": "Unable to read agent.",
+      "not_ready": "Wait for the first SMART scan.",
+      "invalid_input": "Check the entered values.",
+      "wrong_agent": "A different agent responded."
+    },
+    "abort": {
+      "already_configured": "Machine already added.",
+      "reconfigure_successful": "Connection updated.",
+      "reauth_successful": "Connection updated."
+    }
+  },
+  "entity": {
+    "sensor": {
+      "agent_status": {
+        "name": "Connection",
+        "state": {
+          "online": "Connected"
+        }
+      },
+      "agent_version": {
+        "name": "Agent version"
+      },
+      "os": {
+        "name": "Operating system"
+      },
+      "attention_needed": {
+        "name": "Disk health",
+        "state": {
+          "no": "Normal",
+          "maybe": "Warning",
+          "yes": "Critical",
+          "unsupported": "Unsupported",
+          "unknown": "No data"
+        }
+      },
+      "read_status": {
+        "name": "SMART read status",
+        "state": {
+          "ok": "Read",
+          "standby": "Standby",
+          "unsupported": "Unsupported",
+          "partial": "Incomplete",
+          "unavailable": "Unavailable"
+        }
+      },
+      "smart_status": {
+        "name": "SMART test status",
+        "state": {
+          "passed": "Passed",
+          "failed": "Failed"
+        }
+      },
+      "temperature": {
+        "name": "Temperature"
+      },
+      "power_on_hours": {
+        "name": "Power-on hours"
+      },
+      "capacity_bytes": {
+        "name": "Capacity"
+      },
+      "wear_leveling_count": {
+        "name": "Endurance used"
+      },
+      "reallocated_sector_count": {
+        "name": "Reallocated sectors"
+      },
+      "reported_uncorrectable_errors": {
+        "name": "Reported uncorrectable errors"
+      },
+      "offline_uncorrectable": {
+        "name": "Offline uncorrectable"
+      },
+      "reallocated_event_count": {
+        "name": "Reallocation events"
+      },
+      "current_pending_sector_count": {
+        "name": "Pending sectors"
+      },
+      "power_cycle_count": {
+        "name": "Power cycles"
+      },
+      "spin_retry_count": {
+        "name": "Spin retries"
+      },
+      "command_timeout": {
+        "name": "Command timeout (RAW)"
+      },
+      "available_spare": {
+        "name": "Available spare"
+      },
+      "available_spare_threshold": {
+        "name": "Spare threshold"
+      },
+      "unsafe_shutdowns": {
+        "name": "Unsafe shutdowns"
+      },
+      "critical_warning": {
+        "name": "NVMe critical warning"
+      },
+      "media_errors": {
+        "name": "Media errors"
+      },
+      "data_written_bytes": {
+        "name": "Data written"
+      },
+      "data_read_bytes": {
+        "name": "Data read"
+      },
+      "disk_usage": {
+        "name": "Filesystem usage"
+      }
+    },
+    "binary_sensor": {
+      "problem": {
+        "name": "SMART warning"
+      }
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Warning thresholds",
+        "data": {
+          "temperature_warning": "Temperature (°C)",
+          "wear_warning": "Endurance used (%)",
+          "command_timeout_warning": "Command timeout RAW"
+        }
+      }
+    }
+  }
+}

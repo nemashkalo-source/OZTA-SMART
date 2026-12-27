@@ -1,0 +1,9 @@
+title: OZTA SMART
+views:
+  - title: Накопичувачі
+    path: disks
+    icon: mdi:harddisk
+    type: panel
+    cards:
+      - type: custom:ozta-smart-monitor
+        title: Стан накопичувачів

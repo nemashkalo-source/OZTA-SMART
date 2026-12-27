@@ -1,0 +1,73 @@
+import {readFileSync,writeFileSync} from 'node:fs';
+import assert from 'node:assert/strict';
+const source=readFileSync(new URL('../custom_components/ozta_smart/www/ozta-smart-monitor.js',import.meta.url),'utf8');
+const {collect,metricKey,translateReason,statusOf,value,renderDrive,renderFS,OztaSmartCard}=await import('data:text/javascript;base64,'+Buffer.from(source).toString('base64'));
+const states={},entities=[],devices=[];
+function device(entry,id,name,model,via){devices.push({id,name,model,config_entries:[entry],via_device_id:via});}
+function sensor(entry,dev,key,state,attributes={},options={}){
+  const id='sensor.'+dev+'_'+key;
+  entities.push({entity_id:id,platform:'ozta_smart',device_id:dev,config_entry_id:entry,translation_key:key,...options});
+  states[id]={entity_id:id,state:String(state),attributes};
+  return states[id];
+}
+function host(entry,name,os,ver,status='online'){device(entry,entry,name);sensor(entry,entry,'agent_status',status);sensor(entry,entry,'os',os);sensor(entry,entry,'agent_version',ver);}
+function disk(entry,id,name,path,status,metrics={},reasons=[]){
+  device(entry,id,name,name,entry);
+  sensor(entry,id,'attention_needed',status,{device:path,reasons});
+  for(const [key,vals] of Object.entries(metrics))sensor(entry,id,key,vals[0],{unit_of_measurement:vals[1]});
+}
+host('ha','HAOS','Alpine Linux','1.4.0');
+host('server','SERVER','Ubuntu','1.0.0');
+host('omv','OMV','Debian GNU/Linux','1.0.0');
+disk('ha','ha_disk','Накопичувач HAOS','/dev/sda','no',{temperature:[34,'°C'],power_on_hours:[2016,'h']});
+disk('server','srv_disk1','Накопичувач SERVER 1','/dev/sda','no',{temperature:[31,'°C']});
+disk('server','srv_disk2','Накопичувач SERVER 2','/dev/sdb','no',{temperature:[30,'°C']});
+disk('omv','omv_disk1','Example HDD','/dev/sda','maybe',{temperature:[28,'°C'],power_on_hours:[9624,'h'],command_timeout:[103],reallocated_event_count:[7435]},['Command timeout: 103 (warns above 100)','Reallocated events: 7435 (expected 0)']);
+disk('omv','omv_disk2','Example SSD','/dev/sdb','maybe',{temperature:[30,'°C'],power_on_hours:[40608,'h'],data_written_bytes:[44700000000000,'B'],data_read_bytes:[47600000000000,'B'],wear_leveling_count:[22,'%'],command_timeout:[578]},['Command timeout: 578 (warns above 100)']);
+device('omv','omv_fs','OMV Disk Usage',null,'omv');
+sensor('omv','omv_fs','disk_usage_data',42,{mountpoint:'/дані',device:'/dev/sda1',fstype:'ext4',total_gib:491});
+sensor('omv','omv_fs','disk_usage_root',7,{mountpoint:'/',device:'/dev/sdb2',fstype:'ext4',total_gib:118});
+sensor('omv','omv_fs','disk_usage_efi',0,{mountpoint:'/boot/efi',device:'/dev/sdb1',fstype:'vfat',total_gib:1.02});
+let result=collect(states,entities,devices);
+assert.equal(result.length,3);
+const omv=result.find(g=>g.name==='OMV');
+assert.equal(omv.drives.length,2);assert.equal(omv.fs.length,3);
+assert.equal(result.flatMap(g=>g.drives).length,5);
+assert.deepEqual(omv.drives.map(d=>d.status),['warn','warn']);
+assert.equal(omv.drives.find(d=>d.name.startsWith('Example SSD')).path,'/dev/sdb');
+assert.equal(value(omv.drives.find(d=>d.name.startsWith('Example SSD')).m.power_on_hours,'power_on_hours'),'1 692 дн.');
+assert.match(renderDrive(omv.drives[1]),/Події перепризначення|Тайм-аут команд/);
+assert.match(renderDrive(omv.drives.find(d=>d.name==='Example SSD')),/44,7 ТБ/);
+assert.match(renderFS(omv.fs.find(f=>f.s.state==='0')),/0%/);
+console.log('PASS three separate hosts, 5 drives, per-host filesystems, zero usage, translated reasons, unit conversion');
+assert.equal(metricKey({translation_key:'command_timeout'},{}),'command_timeout');
+assert.equal(metricKey({original_name:'Wear Level (% Used)'},{}),'wear_leveling_count');
+assert.equal(metricKey({entity_id:'sensor.drive_reallocated_sector_count'},{}),'reallocated_sector_count');
+assert.equal(metricKey({translation_key:'disk_usage_some_path'},{attributes:{mountpoint:'/',fstype:'ext4'}}),'disk_usage');
+assert.equal(statusOf({attention_needed:{state:'no'}},{}),'good');
+assert.equal(statusOf({attention_needed:{state:'unsupported'}},{}),'unsupported');
+assert.equal(statusOf({attention_needed:{state:'unknown'}},{}),'unknown');
+assert.equal(statusOf({attention_needed:{state:'no'}},{agent_status:{state:'offline'}}),'unknown');
+assert.equal(statusOf({attention_needed:{state:'no'},smart_status:{state:'failed'}},{}),'bad');
+assert.equal(statusOf({attention_needed:{state:'yes'}},{}),'bad');
+assert.equal(value({state:'unavailable'},'temperature'),'Недоступно');
+assert.equal(value({state:'unknown'},'temperature'),'—');
+assert.equal(value({state:'0',attributes:{unit_of_measurement:'%'}},'wear_leveling_count'),'0%');
+assert.match(translateReason('Command timeout: 103 (warns above 100)'),/Тайм-аут команд: 103 \(попередження понад 100\)/);
+console.log('PASS discovery key aliases, status severity, unavailable and actual zero, translation');
+const outside={entity_id:'sensor.unrelated_attention_needed',platform:'other',device_id:'other',config_entry_id:'other'};
+assert.equal(collect({...states,[outside.entity_id]:{state:'yes'}},[...entities,outside],devices).length,3);
+const malicious={...omv.drives[0],name:'<img src=x onerror=alert(1)>',id:'" onmouseover="x'};
+assert.doesNotMatch(renderDrive(malicious),/<img/);
+assert.match(renderDrive(malicious),/&lt;img/);
+console.log('PASS excludes unrelated entities and escapes HTML');
+const fake={states,callWS:async msg=>{if(msg.type==='config/entity_registry/list')return entities;if(msg.type==='config/device_registry/list')return devices;throw new Error('Unexpected call');}};
+const card=Object.create(OztaSmartCard.prototype);
+card._hass=fake;card.render=()=>{};
+await card.load();assert(card.loaded);assert.equal(card.entities.length,entities.length);
+card._hass={callWS:async()=>{throw Error('denied')}};await card.load();assert.match(card.error,/адміністратора/);
+console.log('PASS read-only registry loading and failure feedback');
+const fixture=JSON.stringify({states,entities,devices}).replace(/</g,'\\u003c');
+const preview='<!doctype html><html lang="uk"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>OZTA SMART — демонстрація</title><style>body{margin:0;font-family:system-ui;background:#f4f7f9}.note{background:#e6f0f8;color:#24516c;padding:12px 16px;text-align:center;font-size:14px}ozta-smart-monitor{display:block}</style></head><body><div class="note"><strong>Демонстраційні дані.</strong> Демонстраційні показники, не реальні дані. Не з’єднується з вашим Home Assistant.</div><ozta-smart-monitor></ozta-smart-monitor><script type="module">\n'+source+'\nconst fixture='+fixture+';const demo=document.querySelector("ozta-smart-monitor");demo.setConfig({title:"Стан накопичувачів"});demo.hass={states:fixture.states,callWS:async ({type})=>type==="config/entity_registry/list"?fixture.entities:fixture.devices};</script></body></html>';
+if(process.argv[2]==='--preview' && process.argv[3]) writeFileSync(process.argv[3],preview);
+console.log('ALL OZTA SMART 0.2.1 OFFLINE SELFTESTS PASSED');
