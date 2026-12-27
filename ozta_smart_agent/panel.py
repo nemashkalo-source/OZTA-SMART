@@ -2,6 +2,8 @@
 import html
 import time
 import threading
+from urllib.parse import urlsplit,parse_qs,urlencode
+from protocol import valid_id
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from presentation import normalize_snapshot, filesystem_disk, distinct_filesystems
@@ -156,7 +158,7 @@ def disk_html(d,fs,host_id="",opts=None):
     media={"ssd":"SATA SSD","hdd":"HDD","nvme":"NVMe","unknown":"Накопичувач"}.get(d["kind"],d["kind"])
     cap=f' · {e(size(m["capacity_bytes"]))}' if "capacity_bytes" in m else ""
     passed={"passed":"Загальна перевірка SMART: пройдено","failed":"Загальна перевірка SMART: не пройдено"}.get(m.get("smart_status"),"")
-    main_keys=[k for k in PRIMARY if k in m or k=="temperature" or (k=="wear_leveling_count" and d["kind"] in ("ssd","nvme"))]
+    main_keys=[k for k in PRIMARY if k in m or k=="temperature" or (d["model"].lower().startswith("sk hynix sc311 ") and k in ("data_read_bytes","data_written_bytes")) or (k=="wear_leveling_count" and d["kind"] in ("ssd","nvme"))]
     items="".join(metric_html(k,m,opts) for k in main_keys)
     other="".join(metric_html(k,m,opts) for k in METRICS if k in m and k not in PRIMARY and k!="capacity_bytes")
     notes=f'<ul class="reasons {color}">'+"".join(f"<li>{e(r)}</li>" for r in reasons)+"</ul>" if reasons else ""
@@ -168,8 +170,11 @@ def disk_html(d,fs,host_id="",opts=None):
     note=""
     if d["model"].strip().upper() in ("ST9500325AS","ST9500325ASG") and attrs:
         note='<p><small>Для атрибутів 5, 188 і 196 цієї моделі використано молодше 16-бітне поле; оригінальний RAW збережено нижче.</small></p>'
+    if d["model"].lower().startswith("sk hynix sc311 ") and not all(k in m for k in ("data_written_bytes","data_read_bytes")):
+        note+='<p class="notice">Обсяг читання/запису: формат лічильників виробника не підтверджено. RAW доступний у таблиці.</p>'
     details=f'<details data-key="{e(host_id+"-"+d["id"])}"><summary>Детальні показники</summary><div class="metrics extra">{other}</div>{note}{table}</details>' if other or table else ""
-    return f'<article class="disk {color}"><div class="drive-head"><div><h3>{e(d["model"])}</h3><small>{e(media)}{cap} · {e(d["path"])}</small></div><span class="pill {color}">{e(status)}</span></div><div class="smart-result">{e(passed)}</div>{notes}<div class="metrics">{items}</div>{"".join(fs_html(f) for f in fs)}{details}</article>'
+    history_link=f'<a class="history-link" href="./history?{e(urlencode({"host":host_id,"disk":d["id"],"days":7}))}">Історія та графіки →</a>' if valid_id(host_id) else ""
+    return f'<article class="disk {color}"><div class="drive-head"><div><h3>{e(d["model"])}</h3><small>{e(media)}{cap} · {e(d["path"])}</small></div><span class="pill {color}">{e(status)}</span></div><div class="smart-result">{e(passed)}</div>{notes}<div class="metrics">{items}</div>{"".join(fs_html(f) for f in fs)}{details}{history_link}</article>'
 
 def machine_html(s,title,address,opts):
     disks=s["disks"];fs=distinct_filesystems(s["filesystems"])
@@ -222,7 +227,7 @@ dates();let busy=false,last=content.innerHTML;
 async function refresh(){if(busy)return;busy=true;try{const r=await fetch('./overview',{cache:'no-store',credentials:'same-origin'});if(!r.ok)throw Error('http');const html=await r.text();if(html!==last){const open=new Set([...content.querySelectorAll('details[open]')].map(n=>n.dataset.key));const y=window.scrollY;const focus=document.activeElement?.closest('details')?.dataset.key;content.innerHTML=html;for(const n of content.querySelectorAll('details')){n.open=open.has(n.dataset.key);if(n.dataset.key===focus)n.querySelector('summary')?.focus({preventScroll:true});}dates();window.scrollTo(0,y);last=html;}msg.textContent='';}catch{msg.textContent='Не вдалося оновити дані. Попереднє відображення може бути застарілим.';}finally{busy=false;}}document.querySelector('button').onclick=refresh;setInterval(refresh,30000);"""
 
 def page(snap,version,state=None):
-    return f'<!doctype html><html lang="uk"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>OZTA SMART</title><link rel="stylesheet" href="./style.css"></head><body><header><div><strong>OZTA SMART</strong><small>Моніторинг накопичувачів · {e(version)}</small></div><button type="button">Оновити огляд</button></header><main><div id="content">{render(snap,version,state=state)}</div><div id="message" role="status"></div></main><script src="./app.js"></script></body></html>'
+    return f'<!doctype html><html lang="uk"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>OZTA SMART</title><link rel="stylesheet" href="./style.css"><link rel="stylesheet" href="./history.css"></head><body><header><div><strong>OZTA SMART</strong><small>Моніторинг накопичувачів · {e(version)}</small></div><div class="header-actions"><a class="action" href="./history">Історія</a><button type="button">Оновити огляд</button></div></header><main><div id="content">{render(snap,version,state=state)}</div><div id="message" role="status"></div></main><script src="./app.js"></script></body></html>'
 
 class IngressHandler(BaseHTTPRequestHandler):
     def setup(self):
@@ -237,6 +242,32 @@ class IngressHandler(BaseHTTPRequestHandler):
         self.end_headers();self.wfile.write(data)
     def do_GET(self):
         if self.client_address[0]!=SUPERVISOR: return self.send(403,"Forbidden")
+        req=urlsplit(self.path)
+        if req.path in ("/history.css","/history.js"):
+            import history_ui
+            return self.send(200,history_ui.STYLE if req.path.endswith(".css") else history_ui.SCRIPT,"text/css; charset=utf-8" if req.path.endswith(".css") else "text/javascript; charset=utf-8")
+        if req.path in ("/history","/history.csv"):
+            import history_ui
+            from history import PERIODS
+            import sqlite3
+            try:
+                if len(req.query)>4096:raise ValueError("query")
+                q=parse_qs(req.query,max_num_fields=5);host=q.get("host",[""])[0];disk=q.get("disk",[""])[0];days=int(q.get("days",["7"])[0]);metric=q.get("metric",[""])[0]
+                if days not in PERIODS or bool(host)!=bool(disk) or (host and not(valid_id(host) and valid_id(disk))) or len(metric)>512:raise ValueError("query")
+            except (ValueError,TypeError):return self.send(400,"Неправильні параметри")
+            store=getattr(self.server.collector,"history",None)
+            if req.path=="/history.csv":
+                if not store or not host or not store.info(host,disk):return self.send(404,"Немає історії")
+                self.send_response(200);self.send_header("Content-Type","text/csv; charset=utf-8")
+                self.send_header("Content-Disposition",f'attachment; filename="OZTA-SMART-{disk[:8]}-{days}d.csv"')
+                self.send_header("Cache-Control","no-store");self.send_header("X-Content-Type-Options","nosniff")
+                self.end_headers()
+                try:
+                    for line in store.export(host,disk,days):self.wfile.write(line.encode("utf-8"))
+                except (OSError,sqlite3.Error):pass
+                return
+            try:return self.send(200,history_ui.history_page(store,self.server.version,host,disk,days,metric),"text/html; charset=utf-8")
+            except (sqlite3.Error,OSError):return self.send(503,history_ui.shell('<div class="notice">Сховище історії тимчасово недоступне.</div>',self.server.version),"text/html; charset=utf-8")
         if self.path=="/": return self.send(200,page(self.server.collector.get(),self.server.version,self.server.collector.get_panel_state()),"text/html; charset=utf-8")
         if self.path=="/overview":return self.send(200,render(self.server.collector.get(),self.server.version,state=self.server.collector.get_panel_state()),"text/html; charset=utf-8")
         if self.path=="/style.css":return self.send(200,STYLE,"text/css; charset=utf-8")

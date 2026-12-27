@@ -1,5 +1,5 @@
 name: OZTA SMART — локальний агент
-version: "0.2.5"
+version: "0.2.6"
 slug: ozta_smart_agent
 description: Зчитування SMART фізичних накопичувачів HAOS без зовнішніх сервісів.
 arch:
@@ -22,9 +22,11 @@ host_network: false
 options:
   token: ""
   interval: 300
+  history_days: 365
   active_read_devices: ""
 schema:
   token: password
   interval: int(60,3600)
+  history_days: int(7,1825)
   active_read_devices: str?
 url: "https://github.com/nemashkalo-source/OZTA-SMART"

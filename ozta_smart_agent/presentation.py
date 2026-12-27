@@ -37,6 +37,14 @@ def normalize_disk(d):
             if (a.get("id") in (201,231) and name in ("percent_lifetime_remain","ssd_life_left")
                 and n is not None and n==a.get("value") and 0<=n<=100):
                 m.setdefault("wear_leveling_count",100-n)
+    # A physically implausible transfer total is not a valid measurement.
+    # Preserve RAW unchanged; don't apply a guessed divisor to the real SC311.
+    hours=m.get("power_on_hours")
+    if isinstance(hours,(int,float)) and hours>0:
+        for k in ("data_written_bytes","data_read_bytes"):
+            v=m.get(k)
+            if isinstance(v,(int,float)) and v>hours*3600*10**10:
+                m.pop(k)
     if m.get("temperature")==0 and d["read_status"]!="ok": m.pop("temperature") # incomplete generic response
     return {**d,"metrics":m}
 

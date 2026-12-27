@@ -18,7 +18,7 @@ import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
-VERSION = "0.2.5"
+VERSION = "0.2.6"
 PROTOCOL = 1
 PORT = 9108
 LOG = logging.getLogger("ozta-smart")
@@ -253,7 +253,8 @@ def read_device(path, detected_type, protocol="", preferred=None, active_read=Fa
     return d,info,mode,rc
 
 class Collector:
-    def __init__(self, config):
+    def __init__(self, config, history=None):
+        self.history=history
         self.config=config; self.lock=threading.Lock(); self.snapshot=None; self.previous={}
         self.host_id=config["host_id"]; self.interval=config.get("interval",300); self.preferred={}; self.last_diagnostics={}; self.panel_state=None
     def scan(self):
@@ -301,6 +302,9 @@ class Collector:
             try:
                 snap=self.scan()
                 with self.lock: self.snapshot=snap
+                if self.history:
+                    state=self.get_panel_state()
+                    self.history.record(snap,snap["name"],state[1]["local_options"] if state else {})
                 LOG.info("Оновлено: %d накопичувачів, %d файлових систем",len(snap["disks"]),len(snap["filesystems"]))
             except Exception:
                 LOG.warning("Не вдалося оновити SMART; попередні дані не вважаються актуальними.")
@@ -310,6 +314,10 @@ class Collector:
         with self.lock: return self.snapshot
     def set_panel_state(self,state):
         with self.lock: self.panel_state=(time.time(),state)
+        if self.history:
+            for h in state["hosts"]:
+                if h["online"]:
+                    self.history.record(h["snapshot"],h["name"],h["options"])
     def get_panel_state(self):
         with self.lock:return self.panel_state
 
@@ -378,7 +386,7 @@ def local_config():
     if not identity.exists():
         identity.write_text(secrets.token_hex(16)); identity.chmod(0o600)
     return {"local":True,"bind":"0.0.0.0","port":PORT,"token":options.get("token",""),
-            "interval":options.get("interval",300),"name":"HAOS","host_id":identity.read_text().strip(),
+            "interval":options.get("interval",300),"history_days":options.get("history_days",365),"name":"HAOS","host_id":identity.read_text().strip(),
             "active_read_devices": [x.strip() for x in (options.get("active_read_devices") or "").split(",") if x.strip()]}
 
 def validate(cfg):
@@ -408,7 +416,15 @@ def main():
     if not cfg.get("local"):
         ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.minimum_version=ssl.TLSVersion.TLSv1_2
         ctx.load_cert_chain(cfg["cert"],cfg["key"])
-    collector=Collector(cfg)
+    history=None
+    if cfg.get("local"):
+        from history import HistoryStore
+        try:
+            history=HistoryStore("/data/ozta-smart-history.sqlite3",cfg.get("history_days",365))
+            LOG.info("Історія SMART: %s днів",history.days)
+        except Exception as exc:
+            LOG.error("Сховище історії недоступне: %s",type(exc).__name__)
+    collector=Collector(cfg,history)
     server=Server((cfg["bind"],cfg["port"]),collector,cfg,ctx)
     if cfg.get("local"):
         from panel import start_panel
