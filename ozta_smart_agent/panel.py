@@ -80,7 +80,7 @@ ATTR_LABELS = {
 def attr_name(a):
     original=a.get("name","")
     label=ATTR_LABELS.get(original.lower())
-    return f'{e(label or "Атрибут виробника")}<br><small>{e(original)}</small>'
+    return e(label or "Атрибут виробника")
 def e(value):
     return html.escape(str("—" if value is None else value), quote=True)
 
@@ -151,21 +151,23 @@ def attr_row(a,m=None,opts=None,host="",disk=""):
     if isinstance(raw,str) and raw.isdecimal() and len(raw)<21:raw=num(int(raw))
     elif type(raw) is int:raw=num(raw)
     original=a.get("name","")
-    text=attr_name(a) if original.lower() in ATTR_LABELS or not key else e(METRICS[key][0])+(f"<br><small>{e(original)}</small>" if original else "")
+    text=attr_name(a) if original.lower() in ATTR_LABELS or not key else e(METRICS[key][0])
     default_field=next((f for f in ("value","raw","worst","threshold") if a.get(f) is not None),"value")
-    name=indicator_link(host,disk,key or f"ata:{aid}:{default_field}",text)
+    default_metric=key or f"ata:{aid}:{default_field}"
+    name=indicator_link(host,disk,default_metric,text)
+    link_attr=f' data-history="{e(history_href(host,disk,default_metric))}"' if valid_id(host) and valid_id(disk) else ""
     def cell(label,field,value):
         return f'<td data-label="{label}">'+(indicator_link(host,disk,f"ata:{aid}:{field}",e(value)) if value is not None else "—")+'</td>'
     current=indicator_link(host,disk,key,e(metric_value(key,m[key]))) if key else "—"
-    note=''.join(f'<small class="row-note">{e(x)}</small>' for x in notes)
-    return f'<tr class="{level}" data-attribute="{e(aid)}"><td class="attr-id" data-label="№">{e(aid)}</td><td class="attr-title">{name}{note}</td><td data-label="Значення">{current}</td>'+cell("Норм.","value",a.get("value"))+cell("Найгірше","worst",a.get("worst"))+cell("Поріг","threshold",a.get("threshold"))+cell("RAW","raw",raw)+'</tr>'
+    note=' · '.join(e(x) for x in notes) or '—'
+    return f'<tr class="{level}" data-attribute="{e(aid)}"{link_attr}><td class="attr-id" data-label="№">{e(aid)}</td><td class="attr-title">{name}</td><td data-label="Значення">{current}</td>'+cell("Норм.","value",a.get("value"))+cell("Найгірше","worst",a.get("worst"))+cell("Поріг","threshold",a.get("threshold"))+cell("RAW","raw",raw)+f'<td class="vendor-name">{e(original or "—")}</td><td class="row-note">{note}</td></tr>'
 
 def metric_row(k,m,opts,host,disk):
     level,note=metric_assessment(k,m,opts)
     name=indicator_link(host,disk,k,e(METRICS[k][0]))
-    if note:name+=f'<small class="row-note">{e(note)}</small>'
+    link_attr=f' data-history="{e(history_href(host,disk,k))}"' if valid_id(host) and valid_id(disk) else ""
     val=indicator_link(host,disk,k,e(metric_value(k,m[k])))
-    return f'<tr class="{level}" data-metric="{e(k)}"><td class="attr-id" data-label="№">—</td><td class="attr-title">{name}</td><td data-label="Значення">{val}</td><td data-label="Норм.">—</td><td data-label="Найгірше">—</td><td data-label="Поріг">—</td><td data-label="RAW">—</td></tr>'
+    return f'<tr class="{level}" data-metric="{e(k)}"{link_attr}><td class="attr-id" data-label="№">—</td><td class="attr-title">{name}</td><td data-label="Значення">{val}</td><td data-label="Норм.">—</td><td data-label="Найгірше">—</td><td data-label="Поріг">—</td><td data-label="RAW">—</td><td class="vendor-name">—</td><td class="row-note">{e(note or "—")}</td></tr>'
 
 def disk_html(d,fs,host_id="",opts=None):
     opts=opts or {}
@@ -186,8 +188,8 @@ def disk_html(d,fs,host_id="",opts=None):
     rows="".join(row for _,row in sorted(ordered,key=lambda x:rank[x[0]]))
     table=""
     if rows:
-        head='<th>№</th><th>Атрибут / показник</th><th>Значення</th><th>Норм.</th><th>Найгірше</th><th>Поріг</th><th>RAW виробника</th>'
-        table=f'<div class="table smart-table"><table><thead><tr>{head}</tr></thead><tbody>{rows}</tbody></table></div><small class="table-hint">Проблемні показники першими. Натисніть назву або значення для історії. Жовтий — попередження або історичний поріг; червоний — критичний показник.</small>'
+        head='<th>№</th><th>Атрибут / показник</th><th>Значення</th><th>Норм.</th><th>Найгірше</th><th>Поріг</th><th>RAW виробника</th><th>Назва виробника</th><th>Примітка</th>'
+        table=f'<div class="table smart-table" tabindex="0" role="region" aria-label="Таблиця SMART, горизонтальне прокручування"><table><thead><tr>{head}</tr></thead><tbody>{rows}</tbody></table></div><small class="table-hint">Проблемні показники першими. Натисніть рядок для історії або окреме значення для його графіка. Таблицю можна прокручувати горизонтально. Жовтий — попередження або історичний поріг; червоний — критичний показник.</small>'
     note=""
     if d["model"].strip().upper() in ("ST9500325AS","ST9500325ASG") and attrs:
         note='<p><small>Для підрахунків 5, 188 і 196 цієї моделі використано молодше 16-бітне поле; оригінальний RAW не змінено.</small></p>'
@@ -249,37 +251,34 @@ def render(snap,version,now=None,state=None):
 
 STYLE="""*{box-sizing:border-box}body{margin:0;background:#f4f6f8;color:#20333e;font:14px/1.45 system-ui,sans-serif}header{position:sticky;top:0;z-index:5;padding:13px 26px;background:#fff;border-bottom:1px solid #dbe4e8;display:flex;align-items:center;justify-content:space-between;gap:12px}header strong{font-size:20px;letter-spacing:.2px;color:#0b5668}header small{margin-left:8px}button{background:#fff;color:#075b73;border:1px solid #b9cdd6;border-radius:7px;padding:8px 13px;font:inherit;font-weight:650;cursor:pointer}button:hover{background:#e9f3f6}button:focus-visible,summary:focus-visible{outline:3px solid #57a5bd;outline-offset:3px}main{max-width:1560px;margin:auto;padding:22px 26px}h2,h3{margin:0;line-height:1.3;overflow-wrap:anywhere}h2{font-size:21px}h3{font-size:15px;font-weight:700}small{color:#5a6d79;font-size:12px}.overview{display:flex;gap:12px;flex-wrap:wrap;margin-bottom:20px}.total{flex:1 1 130px;border:1px solid #dce4e8;background:#fff;border-radius:10px;padding:11px 15px;display:flex;align-items:center;justify-content:space-between;gap:10px}.total span{font-size:13px;font-weight:600}.total b{font-size:24px;font-variant-numeric:tabular-nums}.good{--status:#217849;--surface:#e9f5ed;--line:#b4ddc3;color:var(--status)}.warn{--status:#96560b;--surface:#fff3dc;--line:#e6c383;color:var(--status)}.danger{--status:#b4262c;--surface:#fcebec;--line:#e4a6a9;color:var(--status)}.neutral{--status:#536d7b;--surface:#edf2f5;--line:#cbd8df;color:var(--status)}.normal{--status:#12677c;--surface:#f1f5f7;--line:#d4e2e6}.total.good,.total.warn,.total.danger,.total.neutral{background:var(--surface);border-color:var(--line)}.machine{margin:0 0 24px}.machine-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:0 0 12px}.machine-heading h2{display:flex;align-items:center;gap:9px}.count{font-size:12px;font-weight:600;color:#576d79;background:#e4eaee;padding:2px 8px;border-radius:15px}.machine-time{text-align:right;display:flex;flex-direction:column;gap:2px}.online{color:#217849;font-size:12px;font-weight:650}.drives{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:12px;align-items:start}.disk{background:white;border:1px solid #d7e1e7;border-top:3px solid var(--status,#7392a3);border-radius:10px;padding:16px;min-width:0;color:#20333e;box-shadow:0 1px 2px #20333e08}.drive-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:5px}.drive-head h3{font-size:17px}.pill{display:inline-flex;align-items:center;gap:5px;border:1px solid var(--line);background:var(--surface);color:var(--status);border-radius:6px;padding:4px 8px;font-size:12px;font-weight:700;white-space:nowrap}.pill:before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}.smart-result{font-size:12px;color:#5a6d79;margin:5px 0 10px}.smart-result:empty{display:none}.reasons{font-size:13px;color:var(--status);background:var(--surface);border-left:3px solid var(--status);padding:9px 12px 9px 26px;margin:10px 0;border-radius:5px;overflow-wrap:anywhere}.reasons li+li{margin-top:4px}.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(112px,1fr));gap:8px;margin-top:10px}.metric{background:#f3f6f8;padding:8px 10px;border-radius:6px;min-width:0;display:flex;flex-direction:column;gap:2px}.metric span{color:#5a6d79;font-size:12px}.metric b{font-size:16px;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}.metric.warn,.metric.danger{background:var(--surface)}.metric.warn span,.metric.danger span{color:var(--status)}.resource{display:grid;grid-template-columns:1fr auto;gap:4px;margin-top:12px;font-size:12px}.resource progress{grid-column:1/-1}.fs{border-top:1px solid #e4e9ec;margin-top:12px;padding-top:10px}.fs-head{display:flex;align-items:center;justify-content:space-between;gap:12px}.fs-head b{overflow-wrap:anywhere}.fs-head span{font-weight:700;white-space:nowrap}.fs small{overflow-wrap:anywhere}.fs.normal{color:inherit}progress{appearance:none;height:7px;width:100%;border:0;border-radius:7px;overflow:hidden;background:#e5ebef;margin:5px 0}progress::-webkit-progress-bar{background:#e5ebef;border-radius:7px}progress::-webkit-progress-value{background:var(--status,#16748a);border-radius:7px}progress::-moz-progress-bar{background:var(--status,#16748a);border-radius:7px}details{margin-top:12px;border-top:1px solid #dfe7eb;padding-top:10px}summary{cursor:pointer;font-weight:650;color:#075b73;font-size:13px}details[open]>summary{margin-bottom:12px}.extra:empty{display:none}.table{overflow:auto;max-width:100%;margin-top:8px}details h3{font-size:14px;margin-top:15px}table{border-collapse:collapse;width:100%;font-size:12px;min-width:580px}th,td{padding:8px 6px;text-align:left;border-bottom:1px solid #e3e9ed}th{background:#eef3f6;white-space:nowrap}td small{display:block}td:last-child{overflow-wrap:anywhere}tbody tr:nth-child(even){background:#f7f9fa}tbody tr.warn,tbody tr.danger{background:var(--surface);color:var(--status)}.unmatched{background:#fff;border:1px solid #dce4e8;padding:12px 16px;border-radius:8px}.notice,.empty,.offline{background:#edf2f5;border:1px solid #cbd8df;padding:12px 16px;border-radius:8px;color:#435b69;margin-bottom:16px}.offline{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}.offline h2{font-size:19px}#message{font-size:13px;color:#96560b;margin-top:10px}@media(max-width:650px){header{padding:10px 14px}header small{display:none}main{padding:14px}.overview{gap:6px;margin-bottom:18px}.total{flex-basis:110px;padding:9px 10px}.total b{font-size:20px}.machine-heading{align-items:flex-start;gap:6px}.machine-time small{max-width:140px}.disk{padding:12px}.drive-head h3{font-size:15px}.metric b{font-size:15px}.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}}"""
 STYLE+="""
-a.indicator-link{color:inherit;font-weight:650;text-decoration:underline;text-decoration-thickness:1px;text-underline-offset:2px}
+a.indicator-link{color:inherit;font-weight:650;text-decoration:none}
 a.metric{color:inherit;text-decoration:none}
-a.metric:hover,.indicator-link:hover{outline:1px solid #80b7c6}
-a:focus-visible{outline:2px solid #167c95;outline-offset:2px}
-.smart-details{container-type:inline-size}
-.smart-table{overflow:auto;margin-top:10px}
-.smart-table table{width:100%;min-width:0;table-layout:auto}
-.smart-table td,.smart-table th{white-space:normal;overflow-wrap:anywhere}
-.smart-table td{vertical-align:top}
+a.metric:hover{outline:1px solid #80b7c6}
+a:focus-visible,.smart-table:focus-visible{outline:2px solid #167c95;outline-offset:2px}
+.smart-details{min-width:0}
+.smart-table{overflow-x:auto;overflow-y:hidden;margin-top:10px;max-width:100%;-webkit-overflow-scrolling:touch}
+.smart-table table{width:max-content;min-width:100%;table-layout:auto}
+.smart-table td,.smart-table th{white-space:nowrap;overflow-wrap:normal;word-break:normal;vertical-align:middle;padding:7px 8px}
+.smart-table td[data-label],.smart-table .attr-id{font-variant-numeric:tabular-nums}
 .smart-table tr.warn td,.smart-table tr.danger td{background:var(--surface);color:var(--status)}
+.smart-table tr.warn td:first-child,.smart-table tr.danger td:first-child{box-shadow:inset 3px 0 var(--status)}
 .smart-table tr.warn .attr-title,.smart-table tr.danger .attr-title{font-weight:650}
-.smart-table .row-note{display:block;color:inherit;font-size:11px;margin-top:5px}
-.smart-table .attr-title small{overflow-wrap:anywhere}
+.smart-table .row-note,.smart-table .vendor-name{font-size:11px;color:#5a6d79}
+.smart-table tr[data-history]{cursor:pointer}
+.smart-table a{white-space:nowrap;text-decoration:none}
+@media(hover:hover){.smart-table tr[data-history]:hover td{box-shadow:inset 0 -1px #a5c8d2}}
 .table-hint{display:block;margin-top:8px}
-@container (max-width:680px){
- .smart-table table,.smart-table tbody{display:block;width:100%}
- .smart-table thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
- .smart-table tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 10px;padding:9px;border-bottom:1px solid #dbe4e8}
- .smart-table tr.warn,.smart-table tr.danger{background:var(--surface);border-left:3px solid var(--status)}
- .smart-table td,.smart-table tr.warn td,.smart-table tr.danger td{border:0;padding:0;background:none;min-width:0;white-space:normal;text-align:left}
- .smart-table td.attr-id{grid-column:1/-1;font-size:11px;color:#5a6d79}
- .smart-table td.attr-title{grid-column:1/-1;padding-bottom:4px}
- .smart-table td[data-label="Значення"],.smart-table td[data-label="RAW"]{grid-column:1/-1}
- .smart-table td[data-label]::before{content:attr(data-label) " · ";font-size:11px;color:#5a6d79;font-weight:500}
-}
 @media(max-width:650px){header{flex-wrap:wrap;gap:7px}.header-actions{gap:5px}.header-actions .action,header button{padding:7px 9px}}
 """
 SCRIPT="""const content=document.querySelector('#content'), msg=document.querySelector('#message');
 function dates(){for(const t of document.querySelectorAll('time')){const d=new Date(t.dateTime);if(!isNaN(d))t.textContent=d.toLocaleString('uk-UA');}}
 dates();let busy=false,last=content.innerHTML;
-async function refresh(){if(busy)return;busy=true;try{const r=await fetch('./overview',{cache:'no-store',credentials:'same-origin'});if(!r.ok)throw Error('http');const html=await r.text();if(html!==last){const open=new Set([...content.querySelectorAll('details[open]')].map(n=>n.dataset.key));const known=new Set([...content.querySelectorAll('details')].map(n=>n.dataset.key));const y=window.scrollY;const focus=document.activeElement?.closest('details')?.dataset.key;content.innerHTML=html;for(const n of content.querySelectorAll('details')){if(known.has(n.dataset.key))n.open=open.has(n.dataset.key);if(n.dataset.key===focus)n.querySelector('summary')?.focus({preventScroll:true});}dates();window.scrollTo(0,y);last=html;}msg.textContent='';}catch{msg.textContent='Не вдалося оновити дані. Попереднє відображення може бути застарілим.';}finally{busy=false;}}document.querySelector('button').onclick=refresh;setInterval(refresh,30000);"""
+content.addEventListener('click',event=>{
+  if(event.defaultPrevented||event.button!==0||event.target.closest('a,button')||window.getSelection()?.toString())return;
+  const row=event.target.closest('tr[data-history]');
+  if(row&&content.contains(row))window.location.assign(row.dataset.history);
+});
+async function refresh(){if(busy)return;busy=true;try{const r=await fetch('./overview',{cache:'no-store',credentials:'same-origin'});if(!r.ok)throw Error('http');const html=await r.text();if(html!==last){const open=new Set([...content.querySelectorAll('details[open]')].map(n=>n.dataset.key));const known=new Set([...content.querySelectorAll('details')].map(n=>n.dataset.key));const x=new Map([...content.querySelectorAll('details[data-key] .smart-table')].map(n=>[n.closest('details').dataset.key,n.scrollLeft]));const y=window.scrollY;const focus=document.activeElement?.closest('details')?.dataset.key;content.innerHTML=html;for(const n of content.querySelectorAll('details')){if(known.has(n.dataset.key))n.open=open.has(n.dataset.key);const table=n.querySelector('.smart-table');if(table&&x.has(n.dataset.key))table.scrollLeft=x.get(n.dataset.key);if(n.dataset.key===focus)n.querySelector('summary')?.focus({preventScroll:true});}dates();window.scrollTo(0,y);last=html;}msg.textContent='';}catch{msg.textContent='Не вдалося оновити дані. Попереднє відображення може бути застарілим.';}finally{busy=false;}}document.querySelector('button').onclick=refresh;setInterval(refresh,30000);"""
 
 def page(snap,version,state=None):
     return f'<!doctype html><html lang="uk"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>OZTA SMART</title><link rel="stylesheet" href="./style.css"><link rel="stylesheet" href="./history.css"></head><body><header><div><strong>OZTA SMART</strong><small>Моніторинг накопичувачів · {e(version)}</small></div><div class="header-actions"><a class="action" href="./history">Історія</a><button type="button">Оновити огляд</button></div></header><main><div id="content">{render(snap,version,state=state)}</div><div id="message" role="status"></div></main><script src="./app.js"></script></body></html>'
