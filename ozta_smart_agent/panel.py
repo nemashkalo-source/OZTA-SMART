@@ -6,8 +6,7 @@ from urllib.parse import urlsplit,parse_qs,urlencode
 from protocol import valid_id
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from presentation import normalize_snapshot, filesystem_disk, distinct_filesystems
-from protocol import severity
+from presentation import normalize_snapshot, filesystem_disk, distinct_filesystems, metric_assessment, attribute_assessment, disk_severity
 from panel_data import TTL
 
 SUPERVISOR = "172.30.32.2"
@@ -98,7 +97,7 @@ def fresh(s,now):
     return bool(s and -300<=now-s["generated_at"]<=max(900,3*s["interval"]))
 
 def health(d, options=None):
-    code,reasons=severity(d,options or {})
+    code,reasons=disk_severity(d,options or {})
     colors={"no":"good","maybe":"warn","yes":"danger","unknown":"neutral","unsupported":"neutral"}
     status={"no":"Справний","maybe":"Потребує уваги","yes":"Критичне попередження","unknown":"Немає висновку","unsupported":"SMART не підтримується"}[code]
     if code=="unknown":
@@ -126,55 +125,83 @@ def metric_value(key,v):
     if key=="power_on_hours":return f"{num(v)} год"
     return num(v)+unit
 
-def metric_color(key, val, opts):
-    if val is None:return "neutral"
-    if key in ("reallocated_sector_count","current_pending_sector_count","offline_uncorrectable","reported_uncorrectable_errors","media_errors","critical_warning") and val>0:return "danger"
-    if key in ("reallocated_event_count","spin_retry_count") and val>0:return "warn"
-    if key=="command_timeout" and val>opts.get("command_timeout_warning",100):return "warn"
-    if key=="temperature" and val>=opts.get("temperature_warning",60):return "warn"
-    if key=="wear_leveling_count" and val>=opts.get("wear_warning",90):return "warn"
-    return "normal"
+def history_href(host,disk,metric="",days=7):
+    return "./history?"+urlencode({"host":host,"disk":disk,"days":days,**({"metric":metric} if metric else {})})
 
-def metric_html(k,m,opts):
+def indicator_link(host,disk,metric,content,cls="indicator-link"):
+    if not valid_id(host) or not valid_id(disk):return content
+    return f'<a class="{cls}" href="{e(history_href(host,disk,metric))}">{content}</a>'
+
+def metric_color(key,val,opts):
+    return metric_assessment(key,{key:val},opts)[0]
+
+def metric_html(k,m,opts,host="",disk=""):
     val=m.get(k)
-    level=metric_color(k,val,opts)
-    if k=="available_spare" and val is not None and "available_spare_threshold" in m and val<=m["available_spare_threshold"]:level="danger"
+    level,_=metric_assessment(k,m,opts)
     fill=bar(val,level) if k=="wear_leveling_count" and val is not None else ""
-    tooltip=""
     if k=="power_on_hours" and val is not None and val>=24:fill=f'<small>{e(num(val/24))} діб</small>'
-    return f'<div class="metric {level}"><span>{e(METRICS[k][0])}</span><b{tooltip}>{e(metric_value(k,val))}</b>{fill}</div>' 
+    body=f'<span>{e(METRICS[k][0])}</span><b>{e(metric_value(k,val))}</b>{fill}'
+    return indicator_link(host,disk,k,body,f"metric {level}") if val is not None else f'<div class="metric {level}">{body}</div>'
 
-def attr_row(a):
-    val=a.get("value");worst=a.get("worst");th=a.get("threshold")
-    level="danger" if isinstance(th,int) and th>0 and isinstance(val,int) and val<=th else "warn" if isinstance(th,int) and th>0 and isinstance(worst,int) and worst<=th else ""
+def attr_row(a,m=None,opts=None,host="",disk=""):
+    m=m or {};opts=opts or {}
+    aid=a["id"]
+    level,notes,key=attribute_assessment(a,m,opts)
     raw=a.get("raw")
     if isinstance(raw,str) and raw.isdecimal() and len(raw)<21:raw=num(int(raw))
     elif type(raw) is int:raw=num(raw)
-    return f'<tr class="{level}"><td>{e(a["id"])}</td><td>{attr_name(a)}</td><td>{e(val)}</td><td>{e(worst)}</td><td>{e(th)}</td><td>{e(raw)}</td></tr>'
+    original=a.get("name","")
+    text=attr_name(a) if original.lower() in ATTR_LABELS or not key else e(METRICS[key][0])+(f"<br><small>{e(original)}</small>" if original else "")
+    default_field=next((f for f in ("value","raw","worst","threshold") if a.get(f) is not None),"value")
+    name=indicator_link(host,disk,key or f"ata:{aid}:{default_field}",text)
+    def cell(label,field,value):
+        return f'<td data-label="{label}">'+(indicator_link(host,disk,f"ata:{aid}:{field}",e(value)) if value is not None else "—")+'</td>'
+    current=indicator_link(host,disk,key,e(metric_value(key,m[key]))) if key else "—"
+    note=''.join(f'<small class="row-note">{e(x)}</small>' for x in notes)
+    return f'<tr class="{level}" data-attribute="{e(aid)}"><td class="attr-id" data-label="№">{e(aid)}</td><td class="attr-title">{name}{note}</td><td data-label="Значення">{current}</td>'+cell("Норм.","value",a.get("value"))+cell("Найгірше","worst",a.get("worst"))+cell("Поріг","threshold",a.get("threshold"))+cell("RAW","raw",raw)+'</tr>'
+
+def metric_row(k,m,opts,host,disk):
+    level,note=metric_assessment(k,m,opts)
+    name=indicator_link(host,disk,k,e(METRICS[k][0]))
+    if note:name+=f'<small class="row-note">{e(note)}</small>'
+    val=indicator_link(host,disk,k,e(metric_value(k,m[k])))
+    return f'<tr class="{level}" data-metric="{e(k)}"><td class="attr-id" data-label="№">—</td><td class="attr-title">{name}</td><td data-label="Значення">{val}</td><td data-label="Норм.">—</td><td data-label="Найгірше">—</td><td data-label="Поріг">—</td><td data-label="RAW">—</td></tr>'
 
 def disk_html(d,fs,host_id="",opts=None):
     opts=opts or {}
     m=d["metrics"];color,status,reasons=health(d,opts)
+    did=d["id"]
     media={"ssd":"SATA SSD","hdd":"HDD","nvme":"NVMe","unknown":"Накопичувач"}.get(d["kind"],d["kind"])
     cap=f' · {e(size(m["capacity_bytes"]))}' if "capacity_bytes" in m else ""
     passed={"passed":"Загальна перевірка SMART: пройдено","failed":"Загальна перевірка SMART: не пройдено"}.get(m.get("smart_status"),"")
     main_keys=[k for k in PRIMARY if k in m or k=="temperature" or (d["model"].lower().startswith("sk hynix sc311 ") and k in ("data_read_bytes","data_written_bytes")) or (k=="wear_leveling_count" and d["kind"] in ("ssd","nvme"))]
-    items="".join(metric_html(k,m,opts) for k in main_keys)
-    other="".join(metric_html(k,m,opts) for k in METRICS if k in m and k not in PRIMARY and k!="capacity_bytes")
-    notes=f'<ul class="reasons {color}">'+"".join(f"<li>{e(r)}</li>" for r in reasons)+"</ul>" if reasons else ""
+    items="".join(metric_html(k,m,opts,host_id,did) for k in main_keys)
     attrs=d.get("attributes",[])
+    # All interpreted metrics without a corresponding ATA row go into the same table.
+    represented={attribute_assessment(a,m,opts)[2] for a in attrs}
+    additional=[k for k in METRICS if k in m and k not in represented]
+    ordered=[(attribute_assessment(a,m,opts)[0],attr_row(a,m,opts,host_id,did)) for a in attrs]
+    ordered.extend((metric_assessment(k,m,opts)[0],metric_row(k,m,opts,host_id,did)) for k in additional)
+    rank={"danger":0,"warn":1,"normal":2,"neutral":3}
+    rows="".join(row for _,row in sorted(ordered,key=lambda x:rank[x[0]]))
     table=""
-    if attrs:
-        rows="".join(attr_row(a) for a in attrs)
-        table=f'<h3>Атрибути SMART ({len(attrs)})</h3><small>Червоний — поточне нормоване значення досягло порога; жовтий — історичне найгірше значення досягало порога.</small><div class="table"><table><thead><tr><th>№</th><th>Атрибут</th><th>Норм.</th><th>Найгірше</th><th>Поріг</th><th>RAW виробника</th></tr></thead><tbody>{rows}</tbody></table></div>'
+    if rows:
+        head='<th>№</th><th>Атрибут / показник</th><th>Значення</th><th>Норм.</th><th>Найгірше</th><th>Поріг</th><th>RAW виробника</th>'
+        table=f'<div class="table smart-table"><table><thead><tr>{head}</tr></thead><tbody>{rows}</tbody></table></div><small class="table-hint">Проблемні показники першими. Натисніть назву або значення для історії. Жовтий — попередження або історичний поріг; червоний — критичний показник.</small>'
     note=""
     if d["model"].strip().upper() in ("ST9500325AS","ST9500325ASG") and attrs:
-        note='<p><small>Для атрибутів 5, 188 і 196 цієї моделі використано молодше 16-бітне поле; оригінальний RAW збережено нижче.</small></p>'
+        note='<p><small>Для підрахунків 5, 188 і 196 цієї моделі використано молодше 16-бітне поле; оригінальний RAW не змінено.</small></p>'
     if d["model"].lower().startswith("sk hynix sc311 ") and not all(k in m for k in ("data_written_bytes","data_read_bytes")):
         note+='<p class="notice">Обсяг читання/запису: формат лічильників виробника не підтверджено. RAW доступний у таблиці.</p>'
-    details=f'<details data-key="{e(host_id+"-"+d["id"])}"><summary>Детальні показники</summary><div class="metrics extra">{other}</div>{note}{table}</details>' if other or table else ""
-    history_link=f'<a class="history-link" href="./history?{e(urlencode({"host":host_id,"disk":d["id"],"days":7}))}">Історія та графіки →</a>' if valid_id(host_id) else ""
-    return f'<article class="disk {color}"><div class="drive-head"><div><h3>{e(d["model"])}</h3><small>{e(media)}{cap} · {e(d["path"])}</small></div><span class="pill {color}">{e(status)}</span></div><div class="smart-result">{e(passed)}</div>{notes}<div class="metrics">{items}</div>{"".join(fs_html(f) for f in fs)}{details}{history_link}</article>'
+    # Only disk-level communication/SMART results belong outside attribute rows.
+    reading={"partial":"Частина команд SMART не виконана.","standby":"Накопичувач у режимі очікування.","unavailable":"Не вдалося прочитати SMART.","unsupported":"SMART не підтримується або не передає загальний стан."}.get(d["read_status"],"")
+    details=f'<details class="smart-details" data-key="{e(host_id+"-"+did)}" {"open" if color in ("warn","danger") and rows else ""}><summary>Детальні показники ({len(attrs)+len(additional)})</summary>{table}{note}</details>' if rows else ""
+    history_link=f'<a class="history-link" href="{e(history_href(host_id,did))}">Історія та графіки →</a>' if valid_id(host_id) else ""
+    files=""
+    for f in fs:
+        name=indicator_link(host_id,did,"fs:"+f["mountpoint"],e(f["mountpoint"]))
+        files+=fs_html(f).replace(f'<b>{e(f["mountpoint"])}</b>',f'<b>{name}</b>',1)
+    return f'<article class="disk {color}"><div class="drive-head"><div><h3>{e(d["model"])}</h3><small>{e(media)}{cap} · {e(d["path"])}</small></div><span class="pill {color}">{e(status)}</span></div><div class="smart-result">{e(passed)} {e(reading)}</div><div class="metrics">{items}</div>{files}{details}{history_link}</article>'
 
 def machine_html(s,title,address,opts):
     disks=s["disks"];fs=distinct_filesystems(s["filesystems"])
@@ -221,10 +248,38 @@ def render(snap,version,now=None,state=None):
     return out
 
 STYLE="""*{box-sizing:border-box}body{margin:0;background:#f4f6f8;color:#20333e;font:14px/1.45 system-ui,sans-serif}header{position:sticky;top:0;z-index:5;padding:13px 26px;background:#fff;border-bottom:1px solid #dbe4e8;display:flex;align-items:center;justify-content:space-between;gap:12px}header strong{font-size:20px;letter-spacing:.2px;color:#0b5668}header small{margin-left:8px}button{background:#fff;color:#075b73;border:1px solid #b9cdd6;border-radius:7px;padding:8px 13px;font:inherit;font-weight:650;cursor:pointer}button:hover{background:#e9f3f6}button:focus-visible,summary:focus-visible{outline:3px solid #57a5bd;outline-offset:3px}main{max-width:1560px;margin:auto;padding:22px 26px}h2,h3{margin:0;line-height:1.3;overflow-wrap:anywhere}h2{font-size:21px}h3{font-size:15px;font-weight:700}small{color:#5a6d79;font-size:12px}.overview{display:flex;gap:12px;flex-wrap:wrap;margin-bottom:20px}.total{flex:1 1 130px;border:1px solid #dce4e8;background:#fff;border-radius:10px;padding:11px 15px;display:flex;align-items:center;justify-content:space-between;gap:10px}.total span{font-size:13px;font-weight:600}.total b{font-size:24px;font-variant-numeric:tabular-nums}.good{--status:#217849;--surface:#e9f5ed;--line:#b4ddc3;color:var(--status)}.warn{--status:#96560b;--surface:#fff3dc;--line:#e6c383;color:var(--status)}.danger{--status:#b4262c;--surface:#fcebec;--line:#e4a6a9;color:var(--status)}.neutral{--status:#536d7b;--surface:#edf2f5;--line:#cbd8df;color:var(--status)}.normal{--status:#12677c;--surface:#f1f5f7;--line:#d4e2e6}.total.good,.total.warn,.total.danger,.total.neutral{background:var(--surface);border-color:var(--line)}.machine{margin:0 0 24px}.machine-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:0 0 12px}.machine-heading h2{display:flex;align-items:center;gap:9px}.count{font-size:12px;font-weight:600;color:#576d79;background:#e4eaee;padding:2px 8px;border-radius:15px}.machine-time{text-align:right;display:flex;flex-direction:column;gap:2px}.online{color:#217849;font-size:12px;font-weight:650}.drives{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:12px;align-items:start}.disk{background:white;border:1px solid #d7e1e7;border-top:3px solid var(--status,#7392a3);border-radius:10px;padding:16px;min-width:0;color:#20333e;box-shadow:0 1px 2px #20333e08}.drive-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:5px}.drive-head h3{font-size:17px}.pill{display:inline-flex;align-items:center;gap:5px;border:1px solid var(--line);background:var(--surface);color:var(--status);border-radius:6px;padding:4px 8px;font-size:12px;font-weight:700;white-space:nowrap}.pill:before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}.smart-result{font-size:12px;color:#5a6d79;margin:5px 0 10px}.smart-result:empty{display:none}.reasons{font-size:13px;color:var(--status);background:var(--surface);border-left:3px solid var(--status);padding:9px 12px 9px 26px;margin:10px 0;border-radius:5px;overflow-wrap:anywhere}.reasons li+li{margin-top:4px}.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(112px,1fr));gap:8px;margin-top:10px}.metric{background:#f3f6f8;padding:8px 10px;border-radius:6px;min-width:0;display:flex;flex-direction:column;gap:2px}.metric span{color:#5a6d79;font-size:12px}.metric b{font-size:16px;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}.metric.warn,.metric.danger{background:var(--surface)}.metric.warn span,.metric.danger span{color:var(--status)}.resource{display:grid;grid-template-columns:1fr auto;gap:4px;margin-top:12px;font-size:12px}.resource progress{grid-column:1/-1}.fs{border-top:1px solid #e4e9ec;margin-top:12px;padding-top:10px}.fs-head{display:flex;align-items:center;justify-content:space-between;gap:12px}.fs-head b{overflow-wrap:anywhere}.fs-head span{font-weight:700;white-space:nowrap}.fs small{overflow-wrap:anywhere}.fs.normal{color:inherit}progress{appearance:none;height:7px;width:100%;border:0;border-radius:7px;overflow:hidden;background:#e5ebef;margin:5px 0}progress::-webkit-progress-bar{background:#e5ebef;border-radius:7px}progress::-webkit-progress-value{background:var(--status,#16748a);border-radius:7px}progress::-moz-progress-bar{background:var(--status,#16748a);border-radius:7px}details{margin-top:12px;border-top:1px solid #dfe7eb;padding-top:10px}summary{cursor:pointer;font-weight:650;color:#075b73;font-size:13px}details[open]>summary{margin-bottom:12px}.extra:empty{display:none}.table{overflow:auto;max-width:100%;margin-top:8px}details h3{font-size:14px;margin-top:15px}table{border-collapse:collapse;width:100%;font-size:12px;min-width:580px}th,td{padding:8px 6px;text-align:left;border-bottom:1px solid #e3e9ed}th{background:#eef3f6;white-space:nowrap}td small{display:block}td:last-child{overflow-wrap:anywhere}tbody tr:nth-child(even){background:#f7f9fa}tbody tr.warn,tbody tr.danger{background:var(--surface);color:var(--status)}.unmatched{background:#fff;border:1px solid #dce4e8;padding:12px 16px;border-radius:8px}.notice,.empty,.offline{background:#edf2f5;border:1px solid #cbd8df;padding:12px 16px;border-radius:8px;color:#435b69;margin-bottom:16px}.offline{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}.offline h2{font-size:19px}#message{font-size:13px;color:#96560b;margin-top:10px}@media(max-width:650px){header{padding:10px 14px}header small{display:none}main{padding:14px}.overview{gap:6px;margin-bottom:18px}.total{flex-basis:110px;padding:9px 10px}.total b{font-size:20px}.machine-heading{align-items:flex-start;gap:6px}.machine-time small{max-width:140px}.disk{padding:12px}.drive-head h3{font-size:15px}.metric b{font-size:15px}.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}}"""
+STYLE+="""
+a.indicator-link{color:inherit;font-weight:650;text-decoration:underline;text-decoration-thickness:1px;text-underline-offset:2px}
+a.metric{color:inherit;text-decoration:none}
+a.metric:hover,.indicator-link:hover{outline:1px solid #80b7c6}
+a:focus-visible{outline:2px solid #167c95;outline-offset:2px}
+.smart-details{container-type:inline-size}
+.smart-table{overflow:auto;margin-top:10px}
+.smart-table table{width:100%;min-width:0;table-layout:auto}
+.smart-table td,.smart-table th{white-space:normal;overflow-wrap:anywhere}
+.smart-table td{vertical-align:top}
+.smart-table tr.warn td,.smart-table tr.danger td{background:var(--surface);color:var(--status)}
+.smart-table tr.warn .attr-title,.smart-table tr.danger .attr-title{font-weight:650}
+.smart-table .row-note{display:block;color:inherit;font-size:11px;margin-top:5px}
+.smart-table .attr-title small{overflow-wrap:anywhere}
+.table-hint{display:block;margin-top:8px}
+@container (max-width:680px){
+ .smart-table table,.smart-table tbody{display:block;width:100%}
+ .smart-table thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+ .smart-table tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 10px;padding:9px;border-bottom:1px solid #dbe4e8}
+ .smart-table tr.warn,.smart-table tr.danger{background:var(--surface);border-left:3px solid var(--status)}
+ .smart-table td,.smart-table tr.warn td,.smart-table tr.danger td{border:0;padding:0;background:none;min-width:0;white-space:normal;text-align:left}
+ .smart-table td.attr-id{grid-column:1/-1;font-size:11px;color:#5a6d79}
+ .smart-table td.attr-title{grid-column:1/-1;padding-bottom:4px}
+ .smart-table td[data-label="Значення"],.smart-table td[data-label="RAW"]{grid-column:1/-1}
+ .smart-table td[data-label]::before{content:attr(data-label) " · ";font-size:11px;color:#5a6d79;font-weight:500}
+}
+@media(max-width:650px){header{flex-wrap:wrap;gap:7px}.header-actions{gap:5px}.header-actions .action,header button{padding:7px 9px}}
+"""
 SCRIPT="""const content=document.querySelector('#content'), msg=document.querySelector('#message');
 function dates(){for(const t of document.querySelectorAll('time')){const d=new Date(t.dateTime);if(!isNaN(d))t.textContent=d.toLocaleString('uk-UA');}}
 dates();let busy=false,last=content.innerHTML;
-async function refresh(){if(busy)return;busy=true;try{const r=await fetch('./overview',{cache:'no-store',credentials:'same-origin'});if(!r.ok)throw Error('http');const html=await r.text();if(html!==last){const open=new Set([...content.querySelectorAll('details[open]')].map(n=>n.dataset.key));const y=window.scrollY;const focus=document.activeElement?.closest('details')?.dataset.key;content.innerHTML=html;for(const n of content.querySelectorAll('details')){n.open=open.has(n.dataset.key);if(n.dataset.key===focus)n.querySelector('summary')?.focus({preventScroll:true});}dates();window.scrollTo(0,y);last=html;}msg.textContent='';}catch{msg.textContent='Не вдалося оновити дані. Попереднє відображення може бути застарілим.';}finally{busy=false;}}document.querySelector('button').onclick=refresh;setInterval(refresh,30000);"""
+async function refresh(){if(busy)return;busy=true;try{const r=await fetch('./overview',{cache:'no-store',credentials:'same-origin'});if(!r.ok)throw Error('http');const html=await r.text();if(html!==last){const open=new Set([...content.querySelectorAll('details[open]')].map(n=>n.dataset.key));const known=new Set([...content.querySelectorAll('details')].map(n=>n.dataset.key));const y=window.scrollY;const focus=document.activeElement?.closest('details')?.dataset.key;content.innerHTML=html;for(const n of content.querySelectorAll('details')){if(known.has(n.dataset.key))n.open=open.has(n.dataset.key);if(n.dataset.key===focus)n.querySelector('summary')?.focus({preventScroll:true});}dates();window.scrollTo(0,y);last=html;}msg.textContent='';}catch{msg.textContent='Не вдалося оновити дані. Попереднє відображення може бути застарілим.';}finally{busy=false;}}document.querySelector('button').onclick=refresh;setInterval(refresh,30000);"""
 
 def page(snap,version,state=None):
     return f'<!doctype html><html lang="uk"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>OZTA SMART</title><link rel="stylesheet" href="./style.css"><link rel="stylesheet" href="./history.css"></head><body><header><div><strong>OZTA SMART</strong><small>Моніторинг накопичувачів · {e(version)}</small></div><div class="header-actions"><a class="action" href="./history">Історія</a><button type="button">Оновити огляд</button></div></header><main><div id="content">{render(snap,version,state=state)}</div><div id="message" role="status"></div></main><script src="./app.js"></script></body></html>'
@@ -252,8 +307,8 @@ class IngressHandler(BaseHTTPRequestHandler):
             import sqlite3
             try:
                 if len(req.query)>4096:raise ValueError("query")
-                q=parse_qs(req.query,max_num_fields=5);host=q.get("host",[""])[0];disk=q.get("disk",[""])[0];days=int(q.get("days",["7"])[0]);metric=q.get("metric",[""])[0]
-                if days not in PERIODS or bool(host)!=bool(disk) or (host and not(valid_id(host) and valid_id(disk))) or len(metric)>512:raise ValueError("query")
+                q=parse_qs(req.query,max_num_fields=5);host=q.get("host",[""])[0];disk=q.get("disk",[""])[0];days=int(q.get("days",["7"])[0]);metric=q.get("metric",[""])[0];page_no=int(q.get("page",["1"])[0])
+                if days not in PERIODS or bool(host)!=bool(disk) or (host and not(valid_id(host) and valid_id(disk))) or len(metric)>512 or not 1<=page_no<=100000:raise ValueError("query")
             except (ValueError,TypeError):return self.send(400,"Неправильні параметри")
             store=getattr(self.server.collector,"history",None)
             if req.path=="/history.csv":
@@ -266,7 +321,7 @@ class IngressHandler(BaseHTTPRequestHandler):
                     for line in store.export(host,disk,days):self.wfile.write(line.encode("utf-8"))
                 except (OSError,sqlite3.Error):pass
                 return
-            try:return self.send(200,history_ui.history_page(store,self.server.version,host,disk,days,metric),"text/html; charset=utf-8")
+            try:return self.send(200,history_ui.history_page(store,self.server.version,host,disk,days,metric,page_no),"text/html; charset=utf-8")
             except (sqlite3.Error,OSError):return self.send(503,history_ui.shell('<div class="notice">Сховище історії тимчасово недоступне.</div>',self.server.version),"text/html; charset=utf-8")
         if self.path=="/": return self.send(200,page(self.server.collector.get(),self.server.version,self.server.collector.get_panel_state()),"text/html; charset=utf-8")
         if self.path=="/overview":return self.send(200,render(self.server.collector.get(),self.server.version,state=self.server.collector.get_panel_state()),"text/html; charset=utf-8")

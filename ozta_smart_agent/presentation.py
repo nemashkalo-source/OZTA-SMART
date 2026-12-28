@@ -76,3 +76,86 @@ def distinct_filesystems(items):
         if key in groups:groups[key]["aliases"].append(f["mountpoint"])
         else:groups[key]={**f,"aliases":[]}
     return list(groups.values())
+
+# Attribute-to-metric correspondence follows the collector's ATA IDs.
+# Other temperature or vendor-specific counters retain their own RAW/normalized history.
+ATA_METRIC_IDS={5:"reallocated_sector_count",10:"spin_retry_count",12:"power_cycle_count",
+                187:"reported_uncorrectable_errors",188:"command_timeout",
+                196:"reallocated_event_count",197:"current_pending_sector_count",
+                198:"offline_uncorrectable"}
+def attribute_metric(metrics,a):
+    key=ATA_METRIC_IDS.get(a.get("id"))
+    name=str(a.get("name","")).lower()
+    if a.get("id")==9 and name=="power_on_hours":key="power_on_hours"
+    if a.get("id")==194 and name=="temperature_celsius":key="temperature"
+    if a.get("id")==241 and name in ("total_lbas_written","total_writes_gb"):key="data_written_bytes"
+    if a.get("id")==242 and name in ("total_lbas_read","total_reads_gb"):key="data_read_bytes"
+    return key if key in metrics else None
+
+def metric_assessment(key,m,opts):
+    v=m.get(key)
+    if v is None:return "neutral","Немає даних"
+    if key in ("reallocated_sector_count","current_pending_sector_count","offline_uncorrectable","reported_uncorrectable_errors","media_errors","critical_warning") and v>0:
+        return "danger","Значення більше 0"
+    if key in ("reallocated_event_count","spin_retry_count") and v>0:
+        return "warn","Значення більше 0"
+    if key=="available_spare" and "available_spare_threshold" in m and v<=m["available_spare_threshold"]:
+        return "danger",f"Досягнуто порога резерву: {m['available_spare_threshold']}%"
+    limits={"command_timeout":(opts.get("command_timeout_warning",100),False,""),
+            "temperature":(opts.get("temperature_warning",60),True," °C"),
+            "wear_leveling_count":(opts.get("wear_warning",90),True,"%")}
+    if key in limits:
+        limit,equal,unit=limits[key]
+        if v>=limit if equal else v>limit:
+            return "warn",f"Поріг сповіщення: {limit}{unit}"
+    return "normal",""
+
+def attribute_assessment(a,metrics,opts):
+    key=attribute_metric(metrics,a)
+    level,note=metric_assessment(key,metrics,opts) if key else ("normal","")
+    val,worst,th=a.get("value"),a.get("worst"),a.get("threshold")
+    notes=[note] if note else []
+    if type(th) is int and th>0:
+        if type(val) is int and val<=th:
+            level="danger";notes.append(f"Норм. {val} ≤ поріг {th}")
+        elif type(worst) is int and worst<=th:
+            if level!="danger":level="warn"
+            notes.append(f"Раніше: найгірше {worst} ≤ поріг {th}")
+    return level,notes,key
+
+def disk_severity(d,opts):
+    """Keep collector/integration contract; supplement local UI history with
+    explicit current ATA vendor threshold failures."""
+    from protocol import severity
+    code,reasons=severity(d,opts)
+    if d["read_status"]=="ok":
+        failures=[f"SMART {a['id']}: норм. {a['value']} ≤ поріг {a['threshold']}."
+                  for a in d.get("attributes",[])
+                  if type(a.get("threshold")) is int and a["threshold"]>0
+                  and type(a.get("value")) is int and a["value"]<=a["threshold"]]
+        if failures: return "yes",failures+reasons
+    return code,reasons
+
+# The 0.2.6 database retained reasons with these exact prefixes. Use only the
+# reason belonging to the selected metric, never the overall disk severity.
+REASON_PREFIXES={
+    "reallocated_sector_count":("danger","Перепризначені сектори:"),
+    "current_pending_sector_count":("danger","Нестабільні сектори:"),
+    "reported_uncorrectable_errors":("danger","Невиправні помилки:"),
+    "offline_uncorrectable":("danger","Невиправні сектори:"),
+    "media_errors":("danger","Помилки носія:"),
+    "critical_warning":("danger","Критичний код NVMe:"),
+    "available_spare":("danger","Резерв NVMe досяг"),
+    "temperature":("warn","Температура:"),
+    "wear_leveling_count":("warn","Зношення:"),
+    "command_timeout":("warn","Тайм-аут команд:"),
+    "reallocated_event_count":("warn","Події перепризначення:"),
+    "spin_retry_count":("warn","Повторні спроби розкручування:"),
+}
+def recorded_metric_alert(key,reasons):
+    candidate=REASON_PREFIXES.get(key)
+    if candidate:
+        level,prefix=candidate
+        for reason in reasons:
+            if isinstance(reason,str) and reason.startswith(prefix):return level,reason
+    return "",""

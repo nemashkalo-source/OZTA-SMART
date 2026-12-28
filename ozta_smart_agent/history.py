@@ -4,6 +4,7 @@ import io
 import json
 import logging
 import math
+import re
 import sqlite3
 import threading
 import time
@@ -11,8 +12,8 @@ import zlib
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from presentation import normalize_disk, filesystem_disk, distinct_filesystems
-from protocol import severity, valid_id
+from presentation import normalize_disk, filesystem_disk, distinct_filesystems, disk_severity, recorded_metric_alert
+from protocol import valid_id
 
 LOG = logging.getLogger("ozta-smart.history")
 COUNTERS = {
@@ -43,6 +44,27 @@ def fresh(s,now):
 
 def iso_number(x):
     return type(x) in (int,float) and math.isfinite(x)
+
+PAGE_SIZE=50
+ATA_FIELDS={"value":"Нормоване значення","worst":"Найгірше значення","threshold":"Поріг виробника","raw":"RAW виробника"}
+
+def ata_key(metric):
+    match=re.fullmatch(r"ata:([0-9]{1,3}):(value|worst|threshold|raw)",metric or "")
+    if match and 0<=int(match[1])<=255:return int(match[1]),match[2]
+    return None
+
+def evidence(raw):
+    return json.loads(zlib.decompress(raw))
+
+def attributes(raw):
+    return {a["id"]:a for a in evidence(raw).get("attributes",[]) if isinstance(a,dict) and type(a.get("id")) is int and 0<=a["id"]<=255}
+
+def chart_number(value,raw_field=False):
+    # Compound text and integers that JavaScript cannot represent exactly are
+    # available in the chronological table and CSV, never coerced into a graph.
+    if raw_field and isinstance(value,str) and re.fullmatch(r"[0-9]{1,20}",value):
+        value=int(value)
+    return value if iso_number(value) and (not raw_field or 0<=value<=2**53-1) else None
 
 def history_disk(d):
     # Retain original RAW attributes. Do not graph an impossible cumulative byte
@@ -123,7 +145,7 @@ class HistoryStore:
                     metrics=dict(d["metrics"])
                     assigned=[f for f in fs if (match:=filesystem_disk(f,s["disks"])) and match["id"]==disk]
                     for f in assigned: metrics["fs:"+f["mountpoint"]]=f["percent"]
-                    level,reasons=severity(normalize_disk(original),opts or {})
+                    level,reasons=disk_severity(normalize_disk(original),opts or {})
                     # Keep exact source rows, including raw representations and input metrics.
                     evidence={"attributes":original.get("attributes",[]),"source_metrics":original["metrics"],
                               "filesystems":assigned,"reasons":reasons}
@@ -177,21 +199,35 @@ class HistoryStore:
             r=db.execute("SELECT * FROM disks WHERE host=? AND disk=?",(host,disk)).fetchone()
             return dict(r) if r else None
 
-    def read(self,host,disk,days,metric=None,now=None):
+    def read(self,host,disk,days,metric=None,now=None,page=1):
         now=int(time.time() if now is None else now);start=now-days*86400
-        # Keep bounded chart size; preserve min, max and last within each time bucket.
         span=max(60,math.ceil(days*86400/240))
         keys=set();buckets={};first=last=None;last_ts=None;gap=False;n=0
+        selected=ata_key(metric)
+        names={}
         with self.connect() as db:
-            for r in db.execute("SELECT ts,interval,status,metrics FROM samples WHERE host=? AND disk=? AND ts BETWEEN ? AND ? ORDER BY ts",(host,disk,start,now+300)):
+            # All prior 0.2.6 samples already contain the original ATA rows.
+            # No database migration, extra samples, or destructive rewrite.
+            params=(host,disk,start,now+300)
+            recent_source=db.execute("SELECT raw FROM samples WHERE host=? AND disk=? AND ts BETWEEN ? AND ? AND status='ok' ORDER BY ts DESC LIMIT 1",params).fetchone()
+            if recent_source:
+                names.update((i,a.get("name","")) for i,a in attributes(recent_source["raw"]).items())
+            cols="ts,interval,status,metrics"+(",raw" if selected else "")
+            for r in db.execute(f"SELECT {cols} FROM samples WHERE host=? AND disk=? AND ts BETWEEN ? AND ? ORDER BY ts",params):
                 n+=1
                 m=json.loads(r["metrics"])
                 if r["status"]!="ok":
                     gap=True
                     continue
                 keys.update(k for k,v in m.items() if iso_number(v))
-                v=m.get(metric)
-                if not iso_number(v):
+                if selected:
+                    aid,field=selected
+                    a=attributes(r["raw"]).get(aid)
+                    if a:names[aid]=a.get("name","")
+                    v=chart_number(a.get(field) if a else None,field=="raw")
+                else:
+                    v=chart_number(m.get(metric))
+                if v is None:
                     gap=True
                     continue
                 t=r["ts"]
@@ -201,11 +237,25 @@ class HistoryStore:
                 bucket=(t-start)//span
                 if bucket not in buckets:buckets[bucket]=[t,v,v,v,gap]
                 else:
+                    # Don't bridge missing measurements in the same bucket.
                     b=buckets[bucket];b[0]=t;b[1]=min(b[1],v);b[2]=max(b[2],v);b[3]=v;b[4]=b[4] or gap
                 gap=False
-            events=[dict(r) for r in db.execute("SELECT ts,level,message FROM events WHERE host=? AND disk=? AND ts BETWEEN ? AND ? ORDER BY ts DESC LIMIT 200",(host,disk,start,now+300))]
-            recent=[dict(r) for r in db.execute("SELECT ts,status,severity,metrics FROM samples WHERE host=? AND disk=? AND ts BETWEEN ? AND ? ORDER BY ts DESC LIMIT 30",(host,disk,start,now+300))]
-        return {"keys":sorted(keys),"points":list(buckets.values()),"first":first,"last":last,"events":events,"recent":recent,"count":n,"start":start,"end":now}
+            events=[dict(r) for r in db.execute("SELECT ts,level,message FROM events WHERE host=? AND disk=? AND ts BETWEEN ? AND ? ORDER BY ts DESC LIMIT 200",params)]
+            pages=max(1,math.ceil(n/PAGE_SIZE));page=max(1,min(page,pages))
+            recent=[]
+            for r in db.execute("SELECT ts,status,severity,metrics,raw FROM samples WHERE host=? AND disk=? AND ts BETWEEN ? AND ? ORDER BY ts DESC LIMIT ? OFFSET ?",(*params,PAGE_SIZE,(page-1)*PAGE_SIZE)):
+                row=dict(r)
+                if selected:
+                    a=attributes(row.pop("raw")).get(selected[0])
+                    row["measurement"]=a.get(selected[1]) if a else None
+                    row["attribute"]=a
+                else:
+                    row["measurement"]=json.loads(row["metrics"]).get(metric)
+                    if row["status"]=="ok" and row["measurement"] is not None:
+                        row["alert"],row["reason"]=recorded_metric_alert(metric,evidence(row["raw"]).get("reasons",[]))
+                    row.pop("raw")
+                recent.append(row)
+        return {"keys":sorted(keys),"attributes":names,"points":list(buckets.values()),"first":first,"last":last,"events":events,"recent":recent,"count":n,"start":start,"end":now,"page":page,"pages":pages}
 
     def export(self,host,disk,days,now=None):
         now=int(time.time() if now is None else now)

@@ -18,7 +18,7 @@ import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
-VERSION = "0.2.6"
+VERSION = "0.2.7"
 PROTOCOL = 1
 PORT = 9108
 LOG = logging.getLogger("ozta-smart")
