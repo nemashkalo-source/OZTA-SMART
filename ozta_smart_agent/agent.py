@@ -18,7 +18,7 @@ import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
-VERSION = "0.2.9"
+VERSION = "0.3.0"
 PROTOCOL = 1
 PORT = 9108
 LOG = logging.getLogger("ozta-smart")
@@ -478,12 +478,66 @@ class Handler(BaseHTTPRequestHandler):
     def reject(self):return self.respond(405,{"error":"read_only"})
     do_PUT=reject; do_DELETE=reject; do_PATCH=reject
 
+def discover_local(cfg, collector):
+    """Publish credentials to the authenticated Supervisor, not to LAN/logs."""
+    import urllib.request
+    token=os.environ.get("SUPERVISOR_TOKEN")
+    if not token:
+        LOG.warning("Supervisor недоступний; автовиявлення не виконано.")
+        return
+    host=socket.gethostname()
+    if not re.fullmatch(r"[a-z0-9]{1,32}-ozta-smart-agent",host):
+        LOG.warning("Невідома внутрішня адреса для автовиявлення.")
+        return
+    body=json.dumps({"service":"ozta_smart","config":{
+        "host":host,"token":cfg["token"],"host_id":cfg["host_id"],"name":cfg["name"]}}).encode()
+    # Discovery is stored by Supervisor. Poll only until a first snapshot exists.
+    for _ in range(120):
+        if collector.get() is not None:
+            break
+        time.sleep(5)
+    for _ in range(12):
+        try:
+            req=urllib.request.Request("http://supervisor/discovery",data=body,
+                headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+            opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(req,timeout=8) as r:
+                if json.load(r).get("result")=="ok":
+                    LOG.info("OZTA SMART: повідомлення автовиявлення передано Supervisor.")
+                    return
+        except (OSError,ValueError):
+            pass
+        time.sleep(30)
+    LOG.warning("Автовиявлення не підтверджено. Перезапустіть застосунок після встановлення інтеграції.")
+
+def get_local_token(options, data_dir=Path("/data")):
+    configured=options.get("token","")
+    path=data_dir/"access-token"
+    # Explicit user token remains authoritative; remember it for future empty options.
+    if configured:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{32,128}",configured):
+            raise ValueError("Некоректний токен.")
+        token=configured
+    elif path.exists():
+        return path.read_text().strip()
+    else:
+        token=secrets.token_hex(32)
+    if not path.exists() or path.read_text().strip()!=token:
+        import tempfile
+        fd,tmp=tempfile.mkstemp(prefix=".token-",dir=data_dir)
+        try:
+            with os.fdopen(fd,"w") as f:f.write(token);f.flush();os.fsync(f.fileno())
+            os.replace(tmp,path)
+        finally:
+            if os.path.exists(tmp):os.unlink(tmp)
+    return token
+
 def local_config():
     options=json.loads(Path("/data/options.json").read_text())
     identity=Path("/data/host-id")
     if not identity.exists():
         identity.write_text(secrets.token_hex(16)); identity.chmod(0o600)
-    return {"local":True,"bind":"0.0.0.0","port":PORT,"token":options.get("token",""),
+    return {"local":True,"bind":"0.0.0.0","port":PORT,"token":get_local_token(options),
             "interval":options.get("interval",300),"history_days":options.get("history_days",365),"name":"HAOS","host_id":identity.read_text().strip(),
             "active_read_devices": [x.strip() for x in (options.get("active_read_devices") or "").split(",") if x.strip()]}
 
@@ -531,6 +585,7 @@ def main():
         start_panel(collector, VERSION)
         LOG.info("Вебінтерфейс HA Ingress: порт 8099")
     threading.Thread(target=collector.loop,daemon=True).start()
+    if cfg.get("local"):threading.Thread(target=discover_local,args=(cfg,collector),daemon=True).start()
     LOG.info("OZTA SMART %s: порт %d, інтервал %d с; лише читання",VERSION,cfg["port"],cfg["interval"])
     server.serve_forever(poll_interval=1)
 

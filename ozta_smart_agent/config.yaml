@@ -1,5 +1,5 @@
 name: OZTA SMART — локальний агент
-version: "0.2.9"
+version: "0.3.0"
 slug: ozta_smart_agent
 description: Зчитування SMART фізичних накопичувачів HAOS без зовнішніх сервісів.
 arch:
@@ -18,6 +18,8 @@ panel_icon: mdi:harddisk
 panel_title: OZTA SMART
 panel_admin: true
 udev: true
+discovery:
+  - ozta_smart
 host_network: false
 options:
   token: ""

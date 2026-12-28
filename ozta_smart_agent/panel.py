@@ -242,7 +242,7 @@ def render(snap,version,now=None,state=None):
                 active.append((normalize_snapshot(h["snapshot"]),h["name"],h["address"],h["options"]))
             else:offline.append((h["name"],h["address"]))
         if now-stamp>TTL:notice="Зв’язок з інтеграцією втрачено. Віддалені дані не є актуальними."
-    else:notice="Очікуємо дані інтеграції OZTA SMART. Після оновлення інтеграції віддалені машини з’являться автоматично."
+    else:notice="Додайте знайдену інтеграцію OZTA SMART у «Налаштування → Пристрої та служби» для автоматизацій і віддалених машин."
     if fresh(snap,now):active.insert(0,(normalize_snapshot(snap),snap["name"],"",local_opts))
     else:offline.insert(0,("HAOS",""))
     counts={"good":0,"warn":0,"danger":0,"neutral":0}

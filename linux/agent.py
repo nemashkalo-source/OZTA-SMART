@@ -18,7 +18,7 @@ import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
-VERSION = "0.2.9"
+VERSION = "0.3.0"
 PROTOCOL = 1
 PORT = 9108
 LOG = logging.getLogger("ozta-smart")
@@ -411,6 +411,8 @@ class Server(HTTPServer):
     allow_reuse_address=True
     def __init__(self, addr, collector, cfg, ctx=None):
         self.collector=collector; self.cfg=cfg; self.ctx=ctx
+        expiry=cfg.get('pairing_until',0)
+        self.pair_deadline=time.monotonic()+max(0,min(900,expiry-time.time())) if type(expiry) is int else 0
         super().__init__(addr, Handler)
     def get_request(self):
         sock,addr=super().get_request()
@@ -431,7 +433,32 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code); self.send_header("Content-Type","application/json")
         self.send_header("Cache-Control","no-store"); self.send_header("Content-Length",str(len(data)))
         self.end_headers(); self.wfile.write(data)
+    def pairing(self):
+        cfg=self.server.cfg
+        key=cfg.get("pairing_key","")
+        expiry=cfg.get("pairing_until",0)
+        if cfg.get("local") or not self.server.ctx or not re.fullmatch(r"[a-f0-9]{64}",key) or not time.time()<expiry or not time.monotonic()<self.server.pair_deadline:
+            return self.respond(404,{"error":"not_found"})
+        prefix="/v1/pair-proof/"
+        if self.path.startswith(prefix):
+            nonce=self.path[len(prefix):]
+            if not re.fullmatch(r"[a-f0-9]{64}",nonce):
+                return self.respond(400,{"error":"invalid_nonce"})
+            # Cert comes from the actual server context's configured cert, never from caller.
+            cert=ssl.PEM_cert_to_DER_cert(Path(cfg["cert"]).read_text())
+            fp=hashlib.sha256(cert).hexdigest()
+            proof=hmac.new(bytes.fromhex(key),("ozta-pair-v1:"+nonce+":"+fp).encode(),hashlib.sha256).hexdigest()
+            return self.respond(200,{"proof":proof})
+        if self.path=="/v1/pair":
+            sent=self.headers.get("Authorization","")
+            if not hmac.compare_digest(sent.encode(),("Pair "+key).encode()):
+                return self.respond(401,{"error":"unauthorized"})
+            # Keep a brief retry window, no remote changes or command execution.
+            return self.respond(200,{"token":cfg["token"],"host_id":cfg["host_id"]})
+        return self.respond(404,{"error":"not_found"})
     def do_GET(self):
+        if self.path=="/v1/pair" or self.path.startswith("/v1/pair-proof/"):
+            return self.pairing()
         if self.path!="/v1/snapshot":
             self.respond(404,{"error":"not_found"}); return
         sent=self.headers.get("Authorization","")
