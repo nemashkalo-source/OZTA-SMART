@@ -2,7 +2,8 @@
 import json
 from urllib.parse import urlencode
 from history import PERIODS,SEVERITIES,ATA_FIELDS,ata_key
-from panel import e, timestamp, num, metric_value, METRICS, ATTR_LABELS
+from panel import e, timestamp, num, metric_value, metric_label, METRICS, ATTR_LABELS
+from protocol import extra_key,extra_unit
 
 COLORS={"no":"good","maybe":"warn","yes":"danger","unknown":"neutral","unsupported":"neutral"}
 READ={"ok":"Зчитано","partial":"Неповні дані","unavailable":"Недоступно","standby":"Очікування","unsupported":"Не підтримується"}
@@ -24,13 +25,13 @@ def label(key,attributes=None):
     if attr:
         aid,field=attr;name=(attributes or {}).get(aid,"")
         return attr_label(aid,name)+" · "+ATA_FIELDS[field]
-    return "Заповненість "+key[3:] if key.startswith("fs:") else METRICS.get(key,(key,""))[0]
+    return "Заповненість "+key[3:] if key.startswith("fs:") else metric_label(key)
 
 def val(key,x):
     if x is None:return "—"
     if ata_key(key) and isinstance(x,str):
         return x
-    return num(x)+"%" if key.startswith("fs:") else metric_value(key,x) if key in METRICS else num(x)
+    return num(x)+"%" if key.startswith("fs:") else metric_value(key,x) if key in METRICS or extra_key(key) else num(x)
 
 def shell(body,version):
     return f"""<!doctype html><html lang="uk"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Історія · OZTA SMART</title><link rel="stylesheet" href="./style.css"><link rel="stylesheet" href="./history.css"></head><body><header><div><strong>OZTA SMART</strong><small>Історія · {e(version)}</small></div><a class="action" href="./">Огляд</a></header><main>{body}</main><script src="./history.js"></script></body></html>"""
@@ -46,7 +47,7 @@ def history_page(store,version,host="",disk="",days=7,metric="",page=1):
     if not d:return shell('<a href="./history">← Усі накопичувачі</a><p class="empty">Для цього накопичувача ще немає збережених даних.</p>',version)
     data=store.read(host,disk,days,metric,page=page)
     attrs=data["attributes"]
-    keys=[k for k in data["keys"] if k in METRICS or k.startswith("fs:")]
+    keys=[k for k in data["keys"] if k in METRICS or extra_key(k) or k.startswith("fs:")]
     # The list is a navigation menu, not an automatic temperature selection.
     # All four fields for a selected ATA row share its separate history page.
     attr_keys=[f"ata:{aid}:value" for aid in sorted(attrs)]
@@ -81,7 +82,7 @@ def history_page(store,version,host="",disk="",days=7,metric="",page=1):
         a,b=data["first"],data["last"]
         diff=b[1]-a[1];delta=val(metric,abs(diff));prefix="+" if diff>0 else "−" if diff<0 else ""
         summaries=f'<div class="history-summary"><div><small>На початку</small><b>{e(val(metric,a[1]))}</b></div><div><small>Останнє значення у періоді</small><b>{e(val(metric,b[1]))}</b></div><div><small>Зміна за період</small><b>{e(prefix+delta)}</b></div></div>'
-        points=data["points"]; yunit=METRICS.get(metric,("",""))[1];scale=1
+        points=data["points"]; yunit=METRICS.get(metric,("",extra_unit(metric)))[1];scale=1
         if yunit=="bytes":
             hi=max(x[2] for x in points)
             scale,yunit=next(((n,u) for n,u in [(10**12,"ТБ"),(10**9,"ГБ"),(10**6,"МБ"),(10**3,"КБ"),(1,"Б")] if hi>=n),(1,"Б"))
@@ -91,7 +92,7 @@ def history_page(store,version,host="",disk="",days=7,metric="",page=1):
     else:chart='<div class="empty">Немає числових вимірювань для графіка за вибраний період.</div>'
     if metric in ("command_timeout","reallocated_event_count"):
         chart+='<p class="notice">Формат RAW залежить від виробника. Зміна цього значення не є підтвердженою кількістю нових помилок.</p>'
-    if selected and selected[1]=="raw":
+    if (selected and selected[1]=="raw") or extra_key(metric):
         chart+='<p><small>RAW збережено точно. Складені текстові поля та числа поза точною розрядністю графіка відображаються у таблиці без перетворення.</small></p>'
     rows=[]
     for r in data["recent"]:

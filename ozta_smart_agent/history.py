@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from presentation import normalize_disk, filesystem_disk, distinct_filesystems, disk_severity, recorded_metric_alert
-from protocol import valid_id
+from protocol import valid_id,extra_key
 
 LOG = logging.getLogger("ozta-smart.history")
 COUNTERS = {
@@ -227,6 +227,7 @@ class HistoryStore:
                     v=chart_number(a.get(field) if a else None,field=="raw")
                 else:
                     v=chart_number(m.get(metric))
+                    if extra_key(metric) and type(v) is int and abs(v)>2**53-1:v=None
                 if v is None:
                     gap=True
                     continue

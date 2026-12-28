@@ -82,7 +82,7 @@ WantedBy=multi-user.target
         run("systemctl","enable","--now",UNIT_NAME)
         import time; time.sleep(1)
         run("systemctl","is-active","--quiet",UNIT_NAME)
-        print("OZTA SMART AGENT 0.2.4: ВСТАНОВЛЕНО")
+        print("OZTA SMART AGENT 0.2.9: ВСТАНОВЛЕНО")
         show()
     except BaseException:
         # Only paths created by this invocation are removed during rollback.
@@ -149,11 +149,11 @@ def upgrade():
         safe_regular(Path(cfg[key]))
     old=oldfile.read_bytes();new=Path(__file__).with_name("agent.py").read_bytes()
     oldver=re.search(rb'^VERSION = "([0-9.]+)"$',old,re.M)
-    if not oldver or oldver.group(1) not in (b"0.2.1",b"0.2.2",b"0.2.3",b"0.2.4"):
+    if not oldver or oldver.group(1) not in (b"0.2.1",b"0.2.2",b"0.2.3",b"0.2.4",b"0.2.9"):
         raise SystemExit("Непідтримувана версія; нічого не змінено.")
-    if not re.search(rb'^VERSION = "0.2.4"$',new,re.M):raise SystemExit("Неправильний пакет.")
-    if old==new:print("OZTA SMART AGENT 0.2.4: вже встановлено");return
-    if oldver.group(1)==b"0.2.4":raise SystemExit("Інша збірка цієї версії; нічого не змінено.")
+    if not re.search(rb'^VERSION = "0.2.9"$',new,re.M):raise SystemExit("Неправильний пакет.")
+    if old==new:print("OZTA SMART AGENT 0.2.9: вже встановлено");return
+    if oldver.group(1)==b"0.2.9":raise SystemExit("Інша збірка цієї версії; нічого не змінено.")
     compile(new,str(oldfile),"exec")
     backup=BASE/("agent.py.before-"+oldver.group(1).decode())
     if backup.exists() or backup.is_symlink():
@@ -168,14 +168,14 @@ def upgrade():
     try:
         install_atomic(oldfile,new)
         run("systemctl","restart",UNIT_NAME)
-        if not check_service_snapshot(cfg,"0.2.4"):
+        if not check_service_snapshot(cfg,"0.2.9"):
             raise RuntimeError("Нова версія не повернула актуальний знімок")
     except BaseException:
         install_atomic(oldfile,old)
         run("systemctl","restart",UNIT_NAME)
         # Restore the prior running service, preserve backup for diagnosis.
         raise SystemExit("Оновлення не підтверджено, попередній код повернуто. Перевірте журнал служби.")
-    print("OZTA SMART AGENT 0.2.4: ОНОВЛЕНО; API OK. Конфігурація збережена.")
+    print("OZTA SMART AGENT 0.2.9: ОНОВЛЕНО; API OK. Конфігурація збережена.")
 
 def main():
     p=argparse.ArgumentParser();p.add_argument("command",choices=["install","show","upgrade"])

@@ -83,9 +83,17 @@ ATA_METRIC_IDS={5:"reallocated_sector_count",10:"spin_retry_count",12:"power_cyc
                 187:"reported_uncorrectable_errors",188:"command_timeout",
                 196:"reallocated_event_count",197:"current_pending_sector_count",
                 198:"offline_uncorrectable"}
+ATA_KNOWN_NAMES={
+    5:{"reallocated_sector_ct","reallocated_sector_count"},
+    10:{"spin_retry_count"},12:{"power_cycle_count"},
+    187:{"reported_uncorrect","reported_uncorrectable_errors","uncorrectable_error_cnt"},
+    188:{"command_timeout"},196:{"reallocated_event_count"},
+    197:{"current_pending_sector","current_pending_sector_count"},
+    198:{"offline_uncorrectable"},
+}
 def attribute_metric(metrics,a):
-    key=ATA_METRIC_IDS.get(a.get("id"))
     name=str(a.get("name","")).lower()
+    key=ATA_METRIC_IDS.get(a.get("id")) if name in ATA_KNOWN_NAMES.get(a.get("id"),set()) else None
     if a.get("id")==9 and name=="power_on_hours":key="power_on_hours"
     if a.get("id")==194 and name=="temperature_celsius":key="temperature"
     if a.get("id")==241 and name in ("total_lbas_written","total_writes_gb"):key="data_written_bytes"

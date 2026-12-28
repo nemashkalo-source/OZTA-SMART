@@ -2,7 +2,7 @@
 import time
 import json
 import math
-from protocol import valid_id,validate_snapshot,ProtocolError
+from protocol import valid_id,validate_snapshot,ProtocolError,extra_key
 
 MAX_BYTES=2*1024*1024
 MAX_HOSTS=32
@@ -23,7 +23,8 @@ def project_snapshot(s,now=None):
     result["disks"]=[]
     for d in s["disks"]:
         q={k:safe_text(d[k]) for k in ("id","model","path","kind","read_status")}
-        q["metrics"]={k:v for k,v in d["metrics"].items() if k in METRICS}
+        q["metrics"]={k:v for k,v in d["metrics"].items() if k in METRICS or extra_key(k)}
+        q["smart_protocol"]=d.get("smart_protocol","unknown")
         q["attributes"]=[]
         rows=d.get("attributes",[])
         if not isinstance(rows,list): raise ValueError("attributes")

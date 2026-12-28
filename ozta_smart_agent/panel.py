@@ -3,7 +3,7 @@ import html
 import time
 import threading
 from urllib.parse import urlsplit,parse_qs,urlencode
-from protocol import valid_id
+from protocol import valid_id,extra_key,extra_label,extra_unit
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from presentation import normalize_snapshot, filesystem_disk, distinct_filesystems, metric_assessment, attribute_assessment, disk_severity
@@ -80,7 +80,7 @@ ATTR_LABELS = {
 def attr_name(a):
     original=a.get("name","")
     label=ATTR_LABELS.get(original.lower())
-    return e(label or "Атрибут виробника")
+    return e(label or original or "Атрибут виробника")
 def e(value):
     return html.escape(str("—" if value is None else value), quote=True)
 
@@ -120,7 +120,7 @@ def fs_html(f):
 PRIMARY=("temperature","wear_leveling_count","power_on_hours","data_written_bytes","data_read_bytes","power_cycle_count")
 def metric_value(key,v):
     if v is None:return "Немає даних"
-    unit=METRICS[key][1]
+    unit=METRICS.get(key,("",extra_unit(key)))[1]
     if unit=="bytes":return size(v)
     if key=="power_on_hours":return f"{num(v)} год"
     return num(v)+unit
@@ -162,11 +162,16 @@ def attr_row(a,m=None,opts=None,host="",disk=""):
     note=' · '.join(e(x) for x in notes) or '—'
     return f'<tr class="{level}" data-attribute="{e(aid)}"{link_attr}><td class="attr-id" data-label="№">{e(aid)}</td><td class="attr-title">{name}</td><td data-label="Значення">{current}</td>'+cell("Норм.","value",a.get("value"))+cell("Найгірше","worst",a.get("worst"))+cell("Поріг","threshold",a.get("threshold"))+cell("RAW","raw",raw)+f'<td class="vendor-name">{e(original or "—")}</td><td class="row-note">{note}</td></tr>'
 
-def metric_row(k,m,opts,host,disk):
+def metric_label(k):
+    return METRICS[k][0] if k in METRICS else extra_label(k) if extra_key(k) else k
+
+def metric_row(k,m,opts,host,disk,compact=False):
     level,note=metric_assessment(k,m,opts)
-    name=indicator_link(host,disk,k,e(METRICS[k][0]))
+    name=indicator_link(host,disk,k,e(metric_label(k)))
     link_attr=f' data-history="{e(history_href(host,disk,k))}"' if valid_id(host) and valid_id(disk) else ""
     val=indicator_link(host,disk,k,e(metric_value(k,m[k])))
+    if compact:
+        return f'<tr class="{level}" data-metric="{e(k)}"{link_attr}><td class="attr-title">{name}</td><td>{val}{f'<small class="row-note"> · {e(note)}</small>' if note else ''}</td></tr>'
     return f'<tr class="{level}" data-metric="{e(k)}"{link_attr}><td class="attr-id" data-label="№">—</td><td class="attr-title">{name}</td><td data-label="Значення">{val}</td><td data-label="Норм.">—</td><td data-label="Найгірше">—</td><td data-label="Поріг">—</td><td data-label="RAW">—</td><td class="vendor-name">—</td><td class="row-note">{e(note or "—")}</td></tr>'
 
 def disk_html(d,fs,host_id="",opts=None):
@@ -174,6 +179,8 @@ def disk_html(d,fs,host_id="",opts=None):
     m=d["metrics"];color,status,reasons=health(d,opts)
     did=d["id"]
     media={"ssd":"SATA SSD","hdd":"HDD","nvme":"NVMe","unknown":"Накопичувач"}.get(d["kind"],d["kind"])
+    if d.get("smart_protocol")=="SCSI":media={"ssd":"SCSI SSD","hdd":"SCSI HDD"}.get(d["kind"],"SCSI / SAS")
+    elif d.get("smart_protocol")=="ATA" and d["kind"]=="unknown":media="ATA / SATA"
     cap=f' · {e(size(m["capacity_bytes"]))}' if "capacity_bytes" in m else ""
     passed={"passed":"Загальна перевірка SMART: пройдено","failed":"Загальна перевірка SMART: не пройдено"}.get(m.get("smart_status"),"")
     main_keys=[k for k in PRIMARY if k in m or k=="temperature" or (d["model"].lower().startswith("sk hynix sc311 ") and k in ("data_read_bytes","data_written_bytes")) or (k=="wear_leveling_count" and d["kind"] in ("ssd","nvme"))]
@@ -182,13 +189,16 @@ def disk_html(d,fs,host_id="",opts=None):
     # All interpreted metrics without a corresponding ATA row go into the same table.
     represented={attribute_assessment(a,m,opts)[2] for a in attrs}
     additional=[k for k in METRICS if k in m and k not in represented]
+    additional.extend(k for k in sorted(m) if extra_key(k))
+    compact=not attrs
     ordered=[(attribute_assessment(a,m,opts)[0],attr_row(a,m,opts,host_id,did)) for a in attrs]
-    ordered.extend((metric_assessment(k,m,opts)[0],metric_row(k,m,opts,host_id,did)) for k in additional)
+    ordered.extend((metric_assessment(k,m,opts)[0],metric_row(k,m,opts,host_id,did,compact)) for k in additional)
     rank={"danger":0,"warn":1,"normal":2,"neutral":3}
     rows="".join(row for _,row in sorted(ordered,key=lambda x:rank[x[0]]))
     table=""
     if rows:
         head='<th>№</th><th>Атрибут / показник</th><th>Значення</th><th>Норм.</th><th>Найгірше</th><th>Поріг</th><th>RAW виробника</th><th>Назва виробника</th><th>Примітка</th>'
+        if compact:head='<th>Показник</th><th>Значення</th>'
         table=f'<div class="table smart-table" tabindex="0" role="region" aria-label="Таблиця SMART, горизонтальне прокручування"><table><thead><tr>{head}</tr></thead><tbody>{rows}</tbody></table></div><small class="table-hint">Проблемні показники першими. Натисніть рядок для історії або окреме значення для його графіка. Таблицю можна прокручувати горизонтально. Жовтий — попередження або історичний поріг; червоний — критичний показник.</small>'
     note=""
     if d["model"].strip().upper() in ("ST9500325AS","ST9500325ASG") and attrs:

@@ -33,6 +33,38 @@ def finite(x):
 def valid_id(x):
     return isinstance(x,str) and re.fullmatch(r"[a-f0-9]{32}",x) is not None
 
+MAX_EXTRA_METRICS=256
+def extra_key(k):
+    return isinstance(k,str) and len(k)<=200 and re.fullmatch(r"smart:(?:nvme|ata|scsi):[a-z0-9_]+(?::[a-z0-9_]+)*",k) is not None
+
+def extra_label(k):
+    # Translation is presentation only; any new name still passes through.
+    names={
+        "host_reads":"Команди читання","host_writes":"Команди запису",
+        "controller_busy_time":"Час зайнятості контролера",
+        "num_err_log_entries":"Записи журналу помилок",
+        "warning_temp_time":"Час підвищеної температури",
+        "critical_comp_time":"Час критичної температури",
+        "temperature_sensors":"Датчик температури",
+        "data_units_read":"Одиниці прочитаних даних (NVMe)",
+        "data_units_written":"Одиниці записаних даних (NVMe)",
+        "thermal_mgmt_temp1_transition_count":"Переходи терморегуляції 1",
+        "thermal_mgmt_temp2_transition_count":"Переходи терморегуляції 2",
+        "thermal_mgmt_temp1_total_time":"Час терморегуляції 1",
+        "thermal_mgmt_temp2_total_time":"Час терморегуляції 2",
+    }
+    parts=k.split(":")[2:]
+    if parts and parts[0]=="temperature_sensors" and len(parts)==2:
+        return "Датчик температури "+parts[1]
+    if parts and parts[0]=="statistics":
+        return parts[-1].replace("_"," ")
+    return " · ".join(names.get(p,p.replace("_"," ")) for p in parts)
+
+def extra_unit(k):
+    if k.startswith("smart:nvme:temperature_sensors:"):return " °C"
+    if k in ("smart:nvme:controller_busy_time","smart:nvme:warning_temp_time","smart:nvme:critical_comp_time"):return " хв"
+    return ""
+
 def validate_snapshot(obj, max_age=10800, now=None):
     if not isinstance(obj,dict) or obj.get("protocol")!=1 or not valid_id(obj.get("host_id")):
         raise ProtocolError("protocol")
@@ -54,9 +86,13 @@ def validate_snapshot(obj, max_age=10800, now=None):
                 if not all(isinstance(i.get(k),str) for k in ("model","path","kind")) or i.get("read_status") not in ("ok","standby","unsupported","partial","unavailable"):
                     raise ProtocolError("disk")
                 if not isinstance(i.get("metrics"),dict): raise ProtocolError("metrics")
+                if sum(extra_key(k) for k in i["metrics"])>MAX_EXTRA_METRICS:raise ProtocolError("extra metrics")
+                if i.get("smart_protocol","unknown") not in ("ATA","NVMe","SCSI","unknown"):raise ProtocolError("smart protocol")
                 for k,v in i["metrics"].items():
                     if k=="smart_status":
                         if v not in ("passed","failed"): raise ProtocolError("smart")
+                    elif extra_key(k):
+                        if not finite(v) or not -(1<<127)<=v<(1<<128):raise ProtocolError("extra metric")
                     elif not finite(v) or v<0: raise ProtocolError("metric")
             else:
                 if not all(isinstance(i.get(k),str) for k in ("mountpoint","device","fstype")): raise ProtocolError("filesystem")

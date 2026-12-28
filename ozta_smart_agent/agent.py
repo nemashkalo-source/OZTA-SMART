@@ -18,7 +18,7 @@ import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
-VERSION = "0.2.8"
+VERSION = "0.2.9"
 PROTOCOL = 1
 PORT = 9108
 LOG = logging.getLogger("ozta-smart")
@@ -27,6 +27,14 @@ METRICS = {5:"reallocated_sector_count", 187:"reported_uncorrectable_errors",
            188:"command_timeout", 196:"reallocated_event_count",
            197:"current_pending_sector_count", 198:"offline_uncorrectable",
            10:"spin_retry_count", 12:"power_cycle_count"}
+ATA_KNOWN_NAMES={
+    5:{"reallocated_sector_ct","reallocated_sector_count"},
+    10:{"spin_retry_count"},12:{"power_cycle_count"},
+    187:{"reported_uncorrect","reported_uncorrectable_errors","uncorrectable_error_cnt"},
+    188:{"command_timeout"},196:{"reallocated_event_count"},
+    197:{"current_pending_sector","current_pending_sector_count"},
+    198:{"offline_uncorrectable"},
+}
 FS_TYPES = {"ext2","ext3","ext4","xfs","btrfs","zfs","vfat","exfat","ntfs","ntfs3","f2fs"}
 DEVICE_RE = re.compile(r"/dev/[A-Za-z0-9_./-]+\Z")
 TYPE_RE = re.compile(r"[A-Za-z0-9_,+.-]{1,80}\Z")
@@ -104,6 +112,77 @@ def stat_rows(j):
             if not isinstance(flags,dict) or flags.get("valid") is not False:
                 yield str(row.get("name","")).lower(), integer(row.get("value"))
 
+# Standard health-log fields already represented by common metrics.
+NVME_COMMON={
+    "temperature":"temperature","power_on_hours":"power_on_hours",
+    "power_cycles":"power_cycle_count","percentage_used":"wear_leveling_count",
+    "media_errors":"media_errors","critical_warning":"critical_warning",
+    "available_spare":"available_spare","available_spare_threshold":"available_spare_threshold",
+    "unsafe_shutdowns":"unsafe_shutdowns","data_units_written":"data_written_bytes",
+    "data_units_read":"data_read_bytes",
+}
+MAX_EXTRA_METRICS=256
+
+def smart_protocol(j,kind):
+    p=str((j.get("device") or {}).get("protocol","")).upper()
+    if isinstance(j.get("nvme_smart_health_information_log"),dict) or p=="NVME" or kind.startswith("nvme"):return "NVMe"
+    if isinstance(j.get("ata_smart_attributes"),dict) or p=="ATA":return "ATA"
+    if p=="SCSI" or kind=="scsi":return "SCSI"
+    return "unknown"
+
+def extra_metrics(j,m):
+    """Discover numeric scalars in health/statistics logs without a model list.
+    Keys preserve the original smartctl path; unknown semantics remain unknown.
+    Not a dump of identity, credentials, individual error records, or log text.
+    """
+    found={}
+    def emit(parts,value):
+        if len(found)>=MAX_EXTRA_METRICS:return
+        key="smart:"+":".join(parts)
+        if len(key)>200 or not re.fullmatch(r"smart:(?:nvme|ata|scsi):[a-z0-9_]+(?::[a-z0-9_]+)*",key):return
+        if type(value) is int and -(1<<127)<=value<(1<<128):found.setdefault(key,value)
+        elif type(value) is float and -1e30<=value<=1e30:found.setdefault(key,value)
+        elif type(value) is bool:found.setdefault(key,int(value))
+    def walk(value,parts,depth=0):
+        if len(found)>=MAX_EXTRA_METRICS or depth>6:return
+        if isinstance(value,dict):
+            for k,v in value.items():
+                if isinstance(k,str) and re.fullmatch(r"[a-z0-9_]{1,80}",k):
+                    if k in ("serial_number","wwn","token","password","secret","key","certificate"):continue
+                    # smartctl can provide an exact decimal-string companion for big counters.
+                    if k.endswith("_s") and k[:-2] in value and isinstance(v,str) and re.fullmatch(r"[0-9]{1,39}",v):
+                        emit([*parts,k[:-2]],int(v))
+                    elif not (k.endswith("_s") and k[:-2] in value and isinstance(v,str)):walk(v,[*parts,k],depth+1)
+        elif isinstance(value,list):
+            for i,v in enumerate(value[:32]):walk(v,[*parts,str(i+1)],depth+1)
+        else:emit(parts,value)
+    nv=j.get("nvme_smart_health_information_log") or {}
+    if isinstance(nv,dict):
+        for k,v in nv.items():
+            if k in NVME_COMMON and NVME_COMMON[k] in m:continue
+            if k.endswith("_s") and k[:-2] in NVME_COMMON and NVME_COMMON[k[:-2]] in m:continue
+            # nsid is an identifier, not a health measurement.
+            if k in ("nsid","serial_number","wwn","token","password","secret","key","certificate"):continue
+            if re.fullmatch(r"[a-z0-9_]{1,80}",k):
+                if k.endswith("_s") and k[:-2] in nv and isinstance(v,str) and re.fullmatch(r"[0-9]{1,39}",v):
+                    emit(["nvme",k[:-2]],int(v))
+                elif not (k.endswith("_s") and k[:-2] in nv and isinstance(v,str)):walk(v,["nvme",k])
+    for page in (j.get("ata_device_statistics") or {}).get("pages",[]) or []:
+        if not isinstance(page,dict):continue
+        for row in page.get("table",[]) or []:
+            if not isinstance(row,dict):continue
+            flags=row.get("flags",{}) or {}
+            if isinstance(flags,dict) and flags.get("valid") is False:continue
+            name=re.sub(r"[^a-z0-9]+","_",str(row.get("name","")).lower()).strip("_")[:80]
+            pn=page.get("number",page.get("page",0));offset=row.get("offset",row.get("id",0))
+            if not name or type(pn) is not int or type(offset) is not int or min(pn,offset)<0:continue
+            emit(["ata","statistics",str(pn),str(offset),name],row.get("value"))
+    # SCSI/SAS publishes named health/error counters, not ATA attribute IDs.
+    for k,v in j.items():
+        if re.fullmatch(r"scsi_[a-z0-9_]{1,75}",k) and k not in ("scsi_serial_number","scsi_wwn","scsi_debug"):
+            walk(v,["scsi",k])
+    return found
+
 def parse_disk(j, code, device, kind):
     m={}
     def setnum(key,val):
@@ -115,7 +194,8 @@ def parse_disk(j, code, device, kind):
     if capacity is not None: m["capacity_bytes"]=capacity
     rot=integer(j.get("rotation_rate"))
     protocol=j.get("device",{}).get("protocol","")
-    media="nvme" if protocol=="NVMe" or kind=="nvme" else "ssd" if rot==0 else "hdd" if rot else "unknown"
+    detected_protocol=smart_protocol(j,kind)
+    media="nvme" if detected_protocol=="NVMe" else "ssd" if rot==0 else "hdd" if rot else "unknown"
     power=string(j.get("power_mode")).lower()
     messages=j.get("smartctl",{}).get("messages",[]) or []
     sleeping=code==3 and ("standby" in power or "sleep" in power or
@@ -141,8 +221,17 @@ def parse_disk(j, code, device, kind):
     setnum("power_on_hours",j.get("power_on_time",{}).get("hours"))
     setnum("power_cycle_count",j.get("power_cycle_count"))
     for row in j.get("ata_smart_attributes",{}).get("table",[]) or []:
-        key=METRICS.get(row.get("id"))
-        if key: setnum(key,row.get("raw",{}).get("value"))
+        aid=row.get("id")
+        name=str(row.get("name","")).lower()
+        key=METRICS.get(aid) if name in ATA_KNOWN_NAMES.get(aid,set()) else None
+        raw=integer(row.get("raw",{}).get("value"))
+        # Packed RAW counters require a verified interpretation; do not fabricate
+        # a count or alarm for a newly encountered vendor encoding.
+        if key and raw is not None:
+            if aid in (188,196) and raw>65535:
+                # Preserve the existing explicit Seagate decoding downstream.
+                if model.strip().upper() in ("ST9500325AS","ST9500325ASG"):setnum(key,raw)
+            else:setnum(key,raw)
         # PM851 uses 512-byte logical block counters, not GiB or NAND writes.
         # Do not infer units or wear percentages for arbitrary vendor attributes.
         if re.search(r"(?i)\bSamsung\s+SSD\s+PM851\b",model) and block==512:
@@ -169,8 +258,9 @@ def parse_disk(j, code, device, kind):
         if block and ("logical sectors written" in name or "logical sectors read" in name):
             m["data_written_bytes" if "written" in name else "data_read_bytes"]=n*block
     if state in ("standby","unavailable"): m={}
+    else: m.update(extra_metrics(j,m))
     return {"id":stable_id(j,device,kind),"path":device,"model":model,"kind":media,
-            "read_status":state,"metrics":m,
+            "read_status":state,"smart_protocol":detected_protocol,"metrics":m,
             "attributes":ata_attributes(j) if state not in ("standby","unavailable") else []}
 
 def unescape_mount(s):
@@ -247,6 +337,14 @@ def read_device(path, detected_type, protocol="", preferred=None, active_read=Fa
         if not fallback: break
     best=max(candidates,key=lambda c:merit(c[0]))
     d,info,mode,rc=best
+    if (d["read_status"]=="ok" and str(info.get("device",{}).get("protocol","")).upper()=="ATA"
+            and not info.get("ata_device_statistics")):
+        optional_args=["-j","-d",mode,"-l","devstat"]
+        if not active_read and mode not in ("scsi","nvme"):optional_args+=["-n","standby,3"]
+        extra,extra_rc=run_smart([*optional_args,path],timeout=8)
+        if isinstance(extra,dict) and extra_rc==0 and isinstance(extra.get("ata_device_statistics"),dict):
+            info={**info,"ata_device_statistics":extra["ata_device_statistics"]}
+            d=parse_disk(info,rc,path,detected_type)
     # Never lose a SMART failure observed during the same discovery/read cycle.
     if any(x[0]["metrics"].get("smart_status")=="failed" for x in candidates):
         if d["read_status"] in ("ok","partial"): d["metrics"]["smart_status"]="failed"
@@ -285,7 +383,7 @@ class Collector:
                 self.last_diagnostics[(path,kind)]=diag
             old=self.previous.get((path,kind))
             if old and disk["read_status"] in ("standby","unavailable") and not info.get("serial_number"):
-                disk.update({"id":old["id"],"model":old["model"],"kind":old["kind"]})
+                disk.update({"id":old["id"],"model":old["model"],"kind":old["kind"],"smart_protocol":old.get("smart_protocol","unknown")})
             next_previous[(path,kind)]=disk
             disks.append(disk)
         # If controllers present duplicate hardware identifiers, keep one device per ID.
